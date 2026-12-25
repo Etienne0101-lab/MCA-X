@@ -1,0 +1,44 @@
+# Optional Kubernetes scaling deployment (not a mandatory dependency).
+# Secrets via kubectl create secret generic mca-x --from-env-file=.env
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mca-x
+spec:
+  replicas: 1  # SQLite core is single-writer; scale via Postgres profile first
+  selector: { matchLabels: { app: mca-x } }
+  template:
+    metadata: { labels: { app: mca-x } }
+    spec:
+      containers:
+        - name: mca-x
+          image: mca-x:0.1.0
+          ports: [{ containerPort: 8765 }]
+          envFrom: [{ secretRef: { name: mca-x } }]
+          readinessProbe:
+            httpGet: { path: /api/v1/health, port: 8765 }
+            initialDelaySeconds: 3
+          livenessProbe:
+            httpGet: { path: /api/v1/health, port: 8765 }
+            initialDelaySeconds: 10
+          resources:
+            requests: { cpu: "250m", memory: "256Mi" }
+            limits: { cpu: "1", memory: "1Gi" }
+          volumeMounts: [{ name: data, mountPath: /data }]
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: mca-x-data }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: mca-x-data }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 1Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: mca-x }
+spec:
+  selector: { app: mca-x }
+  ports: [{ port: 80, targetPort: 8765 }]

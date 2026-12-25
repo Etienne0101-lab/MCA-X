@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mca-x"
+version = "0.1.0"
+description = "MCA-X — Multidimensional Cognitive Architecture: typed multidimensional memory, domain registry, hypergraph, domain-gated retrieval, neuro-symbolic constraints, model-independent inference gateway"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+mca-x = "mca_x.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mca_x*"]

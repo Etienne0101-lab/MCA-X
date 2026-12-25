@@ -1,0 +1,35 @@
+# MCA-X Security
+
+- **Authentication:** API keys from `MCA_X_API_KEYS="key:role:tenant,..."`;
+  only SHA-256 hashes are retained in memory. `X-API-Key` or
+  `Authorization: Bearer`. Auth is disabled only by explicit
+  `MCA_X_AUTH_DISABLED=1` (local dev/tests) and `/health` reports it.
+- **Authorization:** RBAC reader < writer < admin. Deletes, export and
+  audit require admin; writes require writer. Tool calls pass separate
+  authorization + JSON-Schema validation (`constraints.TOOL_REGISTRY`).
+- **Tenant isolation:** every record/entity/hyperedge/tensor/trace query is
+  tenant-scoped; cross-tenant reads return not-found. Seeded domain
+  definitions are shared read-only fallback; tenant domains override.
+- **Secrets:** env-only, never hardcoded, logged, or returned. `.env` is
+  gitignored; `.env.example` carries placeholders only. Rotate keys by
+  updating env and restarting.
+- **Rate limiting:** per tenant/role/source, `MCA_X_RATE_LIMIT_PER_MIN`
+  (default 240). **Tracing:** `X-Trace-Id` on every response; audit log
+  for writes (`GET /api/v1/audit`, admin).
+- **Untrusted retrieved content:** memory records are fenced as
+  `<untrusted_evidence>` in prompts with an explicit instruction to treat
+  them as data. There is no path from retrieved text to tool execution;
+  model-generated code is never executed (math via AST whitelist only).
+- **Input validation:** strict schemas, per-domain validators reject
+  invalid states pre-commit, body must be valid JSON.
+- **Transport/storage:** TLS terminates at the reverse proxy (compose
+  profile exposes only the API port; Postgres publishes no host port).
+  Encryption at rest = host/volume encryption; back up encrypted, off-host
+  (`scripts/backup.sh`). Data deletion (`DELETE /memory/records/{id}`,
+  admin) and export (`GET /memory/export`, admin) are first-class.
+- **Dependencies:** zero runtime dependencies — minimal supply-chain
+  surface. Optional profiles (Postgres/pgvector, GPU inference image)
+  should be pinned and scanned by the operator.
+- **Model policy:** Gemma models hard-excluded at the router (tested).
+- Report vulnerabilities privately to the maintainer; do not open public
+  issues with exploit details.

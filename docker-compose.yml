@@ -1,0 +1,58 @@
+# MCA-X deployment profiles.
+#   CPU (default):  docker compose up --build
+#   Postgres:       docker compose --profile postgres up --build
+#   GPU (stub):     docker compose --profile gpu up --build   # see note below
+# Secrets come from .env (copy .env.example); never commit real keys.
+services:
+  mca-x:
+    build: .
+    ports:
+      - "8765:8765"
+    environment:
+      MCA_X_DB: /data/mca_x.db
+      MCA_X_API_KEYS: ${MCA_X_API_KEYS:-}
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      MINIMAX_API_KEY: ${MINIMAX_API_KEY:-}
+      MCA_X_LLM_BASE_URL: ${MCA_X_LLM_BASE_URL:-}
+      MCA_X_LLM_API_KEY: ${MCA_X_LLM_API_KEY:-}
+      LLAMACPP_BASE_URL: ${LLAMACPP_BASE_URL:-}
+    volumes:
+      - mca-data:/data
+    restart: unless-stopped
+    # Database is a local file/volume; nothing internal is exposed publicly
+    # beyond the API port. Put a TLS reverse proxy in front for production.
+
+  postgres:
+    # Optional scale-out profile: PostgreSQL + pgvector schema in
+    # database/postgres/. The zero-dependency core does not require it.
+    image: pgvector/pgvector:pg16
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-mca_x}
+      POSTGRES_USER: ${POSTGRES_USER:-mca_x}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./database/postgres/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    # No host port published by default: internal only.
+    restart: unless-stopped
+
+  inference-gpu:
+    # STUB profile, clearly labelled: run your own llama.cpp / vLLM server
+    # image here and point LLAMACPP_BASE_URL / MCA_X_LLM_BASE_URL at it.
+    # MCA-X ships no GPU kernels; profile before optimizing (docs/ARCHITECTURE.md).
+    image: ${GPU_INFERENCE_IMAGE:-ghcr.io/ggml-org/llama.cpp:server}
+    profiles: ["gpu"]
+    command: ["--host", "0.0.0.0", "--port", "8080"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: "no"
+
+volumes:
+  mca-data:
+  pg-data:

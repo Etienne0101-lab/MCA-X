@@ -1,0 +1,27 @@
+# GitHub Actions CI. NOTE: copy this file to .github/workflows/mca-x-ci.yml
+# in the repo (the connector used to push cannot write .github/workflows/).
+name: MCA-X CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run tests (zero dependencies)
+        run: python -m unittest discover -s tests -v
+      - name: Run benchmark
+        run: python -m mca_x.benchmark
+      - name: Server smoke
+        run: |
+          MCA_X_AUTH_DISABLED=1 python -m mca_x --db /tmp/smoke.db serve --port 18765 --seed &
+          sleep 2
+          curl -sf http://127.0.0.1:18765/api/v1/health
+          curl -sf -X POST http://127.0.0.1:18765/api/v1/reasoning/query \
+            -H 'Content-Type: application/json' \
+            -d '{"query":"Which dependency vulnerability affects Application A?"}'
