@@ -2,8 +2,11 @@
 
 - **Authentication:** API keys from `MCA_X_API_KEYS="key:role:tenant,..."`;
   only SHA-256 hashes are retained in memory. `X-API-Key` or
-  `Authorization: Bearer`. Auth is disabled only by explicit
-  `MCA_X_AUTH_DISABLED=1` (local dev/tests) and `/health` reports it.
+  `Authorization: Bearer`. **Fail-closed:** with no keys configured the
+  server refuses to start; auth is disabled only by explicit
+  `MCA_X_DEV_MODE=1` (local dev/tests), loudly logged and reported by
+  `/health` + `/ready`. Keys must be ≥12 chars; roles/tenants validated
+  at startup.
 - **Authorization:** RBAC reader < writer < admin. Deletes, export and
   audit require admin; writes require writer. Tool calls pass separate
   authorization + JSON-Schema validation (`constraints.TOOL_REGISTRY`).
@@ -13,9 +16,12 @@
 - **Secrets:** env-only, never hardcoded, logged, or returned. `.env` is
   gitignored; `.env.example` carries placeholders only. Rotate keys by
   updating env and restarting.
-- **Rate limiting:** per tenant/role/source, `MCA_X_RATE_LIMIT_PER_MIN`
-  (default 240). **Tracing:** `X-Trace-Id` on every response; audit log
-  for writes (`GET /api/v1/audit`, admin).
+- **Rate limiting:** per source, `MCA_X_RATE_LIMIT_PER_MIN`
+  (default 240). **Request limits:** `MCA_X_MAX_BODY_BYTES` (413),
+  socket timeout, CORS allowlist (`MCA_X_CORS_ORIGINS`, empty = none),
+  security headers (nosniff, frame-deny, no-referrer, no-store, CSP).
+  **Tracing:** `X-Trace-Id` on every response; audit log for writes
+  (`GET /api/v1/audit`, admin); structured JSON logs.
 - **Untrusted retrieved content:** memory records are fenced as
   `<untrusted_evidence>` in prompts with an explicit instruction to treat
   them as data. There is no path from retrieved text to tool execution;

@@ -1,10 +1,58 @@
 # MCA-X Benchmarks — measured results
 
 Reproduce: `python3 -m mca_x.benchmark` (add `--json` for machine output).
-Two suites ship: **v2** (the discriminating comparison) and **v1** (the
-original 12-record seeded smoke, kept as a regression check).
+**Headline numbers come from the real-corpus evaluation below.** The
+synthetic suites (v3/v2/v1) are mechanism/regression tests: they prove
+the mechanisms work and catch regressions, and are labelled synthetic
+everywhere — they are not real-world effect sizes.
 
-## Benchmark v2 — MCA-X vs conventional RAG (v0.2.0)
+## Real-corpus evaluation — BEIR SciFact (v0.3.0)
+
+Real public IR dataset (SciFact: 5,183 scientific abstracts, 300 test
+queries with human qrels; fetched at eval time by
+`scripts/fetch_beir.py`, never committed; licence CC BY-NC 2.0).
+Identical corpus/queries/top_k=5/context cap for both systems; both use
+the same hashing embeddings (lexical — a trained embedding model would
+raise both systems' lexical scores; MCA-X's structural metadata
+advantages are independent of the embedding model). Baseline: plain
+dense-vector RAG (bare vectors, cosine top-5, full-chunk context,
+unguarded). MCA-X: full pipeline over metadata-carrying vectors.
+Measured 2026-12-25, dev VM, Python 3.12:
+
+| System | P@5 | R@5 | MRR | nDCG@5 | Citation cov. | Unsupported | Mean ctx tokens | Metadata complete | Stale-hit | p50 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Plain dense-vector RAG | 0.020 | 0.096 | 0.073 | 0.077 | 0.000 | 0.000 | 1,868.4 | 0.000 | 0.000 | ~85 ms |
+| **MCA-X** | **0.133** | **0.612** | **0.526** | **0.540** | **1.000** | **0.000** | **278.1** | **1.000** | **0.000** | ~105 ms |
+
+Honest readings: plain dense is **faster** per query; unsupported and
+stale-hit rates are 0 for both because SciFact records are all
+OBSERVED/sourced with no expired/contradicted entries (those mechanisms
+are exercised by the synthetic suites). MCA-X's recall/precision win
+here comes from hybrid BM25+semantic retrieval, reranking and compact
+evidence — not from metadata filtering, which this corpus cannot test.
+Reproduce: `python3 scripts/fetch_beir.py scifact /tmp/eval-data &&
+python3 -m mca_x evaluate --corpus /tmp/eval-data/scifact/corpus.jsonl
+--queries /tmp/eval-data/scifact/queries.jsonl
+--qrels /tmp/eval-data/scifact/qrels/test.tsv`. The harness accepts any
+operator corpus in BEIR format.
+
+## Benchmark v3 — metadata-carrying vectors vs plain dense-vector RAG (synthetic mechanism test)
+
+Same synthetic 280-record/40-query corpus as v2. Baseline: the *same*
+hashing embeddings as bare vectors, cosine top-5, full-chunk context,
+unguarded, no metadata. MCA-X: metadata-carrying vector retrieval.
+Measured 2026-12-25:
+
+| System | P@5 | R@5 | MRR | Multi-hop | Citation cov. | Unsupported | Mean ctx tokens | Metadata complete | Stale-hit | p50 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Plain dense-vector RAG | 0.065 | 0.163 | 0.091 | 0.000 | 0.000 | 0.733 | 208.4 | 0.000 | 0.460 | ~4.4 ms |
+| **MCA-X metadata vectors** | **0.400** | **1.000** | **1.000** | **1.000** | **1.000** | **0.000** | **165.2** | **1.000** | **0.000** | ~10.6 ms |
+
+Plain dense wins on latency only. 46% of its hits are expired or
+contradicted records it cannot distinguish; MCA-X excludes them from
+the carried envelope before ranking.
+
+## Benchmark v2 — MCA-X vs conventional RAG (v0.2.0, synthetic mechanism test)
 
 **Methodology (scientific-integrity rules).** Identical deterministic
 corpus, identical queries, identical `top_k=5`, identical context-token

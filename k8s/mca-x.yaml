@@ -1,5 +1,6 @@
 # Optional Kubernetes scaling deployment (not a mandatory dependency).
 # Secrets via kubectl create secret generic mca-x --from-env-file=.env
+# (.env must set MCA_X_API_KEYS — fail-closed — and DATABASE_URL for replicas>1)
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -12,11 +13,11 @@ spec:
     spec:
       containers:
         - name: mca-x
-          image: mca-x:0.1.0
+          image: mca-x:0.3.0
           ports: [{ containerPort: 8765 }]
           envFrom: [{ secretRef: { name: mca-x } }]
           readinessProbe:
-            httpGet: { path: /api/v1/health, port: 8765 }
+            httpGet: { path: /api/v1/ready, port: 8765 }
             initialDelaySeconds: 3
           livenessProbe:
             httpGet: { path: /api/v1/health, port: 8765 }

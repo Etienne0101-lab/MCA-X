@@ -145,3 +145,90 @@ def generate(messages: list[dict], model_id: str | None = None, context: str = "
 def health() -> dict:
     return {"models": REGISTRY.list_models(),
             "policy": "No Gemma (hard-excluded). Default NVIDIA Nemotron 3.5 Lightning, MiniMax M3.1 Flash fallback."}
+
+# ---------------- streaming inference (SSE) (v0.3.0) ----------------
+def _stream_openai_compatible(model, messages, timeout=60, max_tokens=1024,
+                              temperature=0.2):
+    """Yield delta text chunks from an OpenAI-compatible SSE stream."""
+    base = os.environ.get(model["base_url_env"], "") or model.get("default_base_url", "")
+    key = os.environ.get(model["api_key_env"], "") if model.get("api_key_env") else ""
+    if not base:
+        raise ValidationError(f"provider {model['provider']} not configured (set {model['base_url_env']})")
+    if model["provider"] in ("nvidia", "minimax") and not key:
+        raise ValidationError(f"provider {model['provider']} not configured (set {model['api_key_env']})")
+    payload = json.dumps({"model": model["model_id"], "messages": messages,
+                          "max_tokens": max_tokens, "temperature": temperature,
+                          "stream": True}).encode()
+    req = urllib.request.Request(base.rstrip("/") + "/chat/completions", data=payload,
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream",
+                 **({"Authorization": f"Bearer {key}"} if key else {})})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                obj = json.loads(data)
+                delta = obj["choices"][0].get("delta", {}).get("content") or ""
+            except Exception:
+                continue
+            if delta:
+                yield delta
+
+def generate_stream(messages: list[dict], model_id: str | None = None,
+                    context: str = "", timeout: int = 60,
+                    max_tokens: int = 1024):
+    """Yield {"type":"delta","text":...} events then a final
+    {"type":"done", model_id, is_llm, usage...}. Provider fallback order
+    and Gemma exclusion match generate(). A provider that fails before
+    its first delta falls through to the next; the extractive fallback
+    streams its labelled answer in chunks and is never presented as LLM."""
+    if not messages:
+        raise ValidationError("messages: required")
+    order = REGISTRY.resolve_order(model_id)
+    attempts, started = [], time.time()
+    for model in order:
+        if is_banned_model(model["model_id"]):
+            attempts.append({"model_id": model["model_id"], "status": "excluded_by_policy"})
+            continue
+        if model["provider"] == "local":
+            text = _extractive_answer(messages, context)
+            attempts.append({"model_id": model["model_id"], "status": "used"})
+            for i in range(0, len(text), 80):
+                yield {"type": "delta", "text": text[i:i + 80]}
+            yield {"type": "done", "model_id": model["model_id"], "provider": "local",
+                   "is_llm": False, "attempts": attempts,
+                   "usage": {"prompt_tokens_approx": _approx_tokens(json.dumps(messages)),
+                             "completion_tokens_approx": _approx_tokens(text),
+                             "cost_usd_approx": 0.0},
+                   "latency_ms": round((time.time() - started) * 1000, 1)}
+            return
+        produced = False
+        try:
+            full = []
+            for delta in _stream_openai_compatible(model, messages, timeout, max_tokens):
+                produced = True
+                full.append(delta)
+                yield {"type": "delta", "text": delta}
+            attempts.append({"model_id": model["model_id"], "status": "used"})
+            yield {"type": "done", "model_id": model["model_id"],
+                   "provider": model["provider"], "is_llm": True,
+                   "attempts": attempts,
+                   "usage": {"prompt_tokens_approx": _approx_tokens(json.dumps(messages)),
+                             "completion_tokens_approx": _approx_tokens("".join(full)),
+                             "cost_usd_approx": None},
+                   "latency_ms": round((time.time() - started) * 1000, 1)}
+            return
+        except Exception as e:
+            attempts.append({"model_id": model["model_id"], "status": "failed",
+                             "error": type(e).__name__ + ": " + str(e)[:200]})
+            if produced:
+                yield {"type": "error", "model_id": model["model_id"],
+                       "error": "stream interrupted after partial output",
+                       "attempts": attempts}
+                return
+            continue
+    yield {"type": "error", "error": "no inference provider available", "attempts": attempts}

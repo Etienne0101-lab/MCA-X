@@ -60,3 +60,36 @@ class HypervectorSpace:
                 "noise_10pct_recovered": recovered,
                 "bundle_member_similarity_by_size": bundle_sims,
                 "note": "Approximate associative memory; authoritative records live in SQLite."}
+
+# ---------------- metadata-carrying bindings (v0.3.0) ----------------
+from . import envelope as _env
+
+def _hdc_space(dim):
+    return {"space_id": f"hdc-bipolar-{dim}", "geometry": "hyperdimensional",
+            "model": "bipolar-vsa", "version": "1", "dim": dim}
+
+def encode_record_with_envelope(space: HypervectorSpace, role_filler: dict,
+                                envelope: dict) -> dict:
+    """Role-filler binding carrying the record's full envelope. The
+    envelope's space is re-stamped to the HDC space; every epistemic /
+    temporal / provenance field is preserved and re-hashed."""
+    env = dict(envelope)
+    env["kind"] = "hdc_binding"
+    env["embedding_space"] = _hdc_space(space.dim)
+    env["metadata_hash"] = _env.metadata_hash(env)
+    return {"vector": space.encode_record(role_filler),
+            "role_filler": dict(role_filler),
+            "metadata_envelope": env, "metadata_hash": env["metadata_hash"]}
+
+def cleanup_with_envelope(space: HypervectorSpace, binding: dict,
+                          candidates: list[str], top_k: int = 3) -> dict:
+    """Associative cleanup; the binding's envelope returns intact."""
+    return {"results": space.cleanup(binding["vector"], candidates, top_k),
+            "metadata_envelope": binding["metadata_envelope"],
+            "metadata_hash": binding["metadata_hash"]}
+
+def unbind_filler_with_envelope(space: HypervectorSpace, binding: dict,
+                                role: str, candidates: list[str]) -> dict:
+    return {"results": space.unbind_filler(binding["vector"], role, candidates),
+            "metadata_envelope": binding["metadata_envelope"],
+            "metadata_hash": binding["metadata_hash"]}

@@ -1,58 +1,100 @@
-# MCA-X deployment profiles.
-#   CPU (default):  docker compose up --build
-#   Postgres:       docker compose --profile postgres up --build
-#   GPU (stub):     docker compose --profile gpu up --build   # see note below
-# Secrets come from .env (copy .env.example); never commit real keys.
+# MCA-X production stack: app + PostgreSQL/pgvector + Caddy (automatic TLS).
+#   cp .env.example .env   # fill in keys/password/domain
+#   ./scripts/deploy.sh    # preflight + up + health wait
+# Single-node SQLite alternative: run the app image alone with MCA_X_DB on a
+# volume (labelled single-node profile; see docs/DEPLOYMENT.md).
 services:
-  mca-x:
+  app:
     build: .
-    ports:
-      - "8765:8765"
     environment:
-      MCA_X_DB: /data/mca_x.db
-      MCA_X_API_KEYS: ${MCA_X_API_KEYS:-}
+      MCA_X_API_KEYS: ${MCA_X_API_KEYS:?set MCA_X_API_KEYS in .env}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-mca_x}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-mca_x}
+      MCA_X_CORS_ORIGINS: ${MCA_X_CORS_ORIGINS:-}
+      MCA_X_RATE_LIMIT_PER_MIN: ${MCA_X_RATE_LIMIT_PER_MIN:-240}
+      MCA_X_MAX_BODY_BYTES: ${MCA_X_MAX_BODY_BYTES:-1000000}
       NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      NVIDIA_BASE_URL: ${NVIDIA_BASE_URL:-}
       MINIMAX_API_KEY: ${MINIMAX_API_KEY:-}
+      MINIMAX_BASE_URL: ${MINIMAX_BASE_URL:-}
+      LLAMACPP_BASE_URL: ${LLAMACPP_BASE_URL:-}
       MCA_X_LLM_BASE_URL: ${MCA_X_LLM_BASE_URL:-}
       MCA_X_LLM_API_KEY: ${MCA_X_LLM_API_KEY:-}
-      LLAMACPP_BASE_URL: ${LLAMACPP_BASE_URL:-}
+      MCA_X_EMBEDDING_BASE_URL: ${MCA_X_EMBEDDING_BASE_URL:-}
+      MCA_X_EMBEDDING_API_KEY: ${MCA_X_EMBEDDING_API_KEY:-}
+      MCA_X_EMBEDDING_MODEL: ${MCA_X_EMBEDDING_MODEL:-}
+      MCA_X_EMBEDDING_DIM: ${MCA_X_EMBEDDING_DIM:-}
+      MCA_X_EXPERIMENTAL_TENSORS: ${MCA_X_EXPERIMENTAL_TENSORS:-1}
+    depends_on:
+      postgres:
+        condition: service_healthy
     volumes:
-      - mca-data:/data
+      - app-data:/data
     restart: unless-stopped
-    # Database is a local file/volume; nothing internal is exposed publicly
-    # beyond the API port. Put a TLS reverse proxy in front for production.
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    deploy:
+      resources:
+        limits: {cpus: "2.0", memory: 2G}
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
+    # No host port: only Caddy reaches the app. For local debugging add
+    # ports: ["127.0.0.1:8765:8765"] in a compose override.
 
   postgres:
-    # Optional scale-out profile: PostgreSQL + pgvector schema in
-    # database/postgres/. The zero-dependency core does not require it.
     image: pgvector/pgvector:pg16
-    profiles: ["postgres"]
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-mca_x}
       POSTGRES_USER: ${POSTGRES_USER:-mca_x}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     volumes:
       - pg-data:/var/lib/postgresql/data
-      - ./database/postgres/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
-    # No host port published by default: internal only.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mca_x} -d ${POSTGRES_DB:-mca_x}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     restart: unless-stopped
+    deploy:
+      resources:
+        limits: {cpus: "2.0", memory: 2G}
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
+    # Internal only: no host port published.
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      MCA_X_DOMAIN: ${MCA_X_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [app]
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
 
   inference-gpu:
-    # STUB profile, clearly labelled: run your own llama.cpp / vLLM server
-    # image here and point LLAMACPP_BASE_URL / MCA_X_LLM_BASE_URL at it.
-    # MCA-X ships no GPU kernels; profile before optimizing (docs/ARCHITECTURE.md).
+    # Optional, clearly labelled: your own llama.cpp / vLLM server image.
+    # MCA-X ships no GPU kernels. Point LLAMACPP_BASE_URL at it.
     image: ${GPU_INFERENCE_IMAGE:-ghcr.io/ggml-org/llama.cpp:server}
     profiles: ["gpu"]
     command: ["--host", "0.0.0.0", "--port", "8080"]
     deploy:
       resources:
         reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
+          devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]
     restart: "no"
 
 volumes:
-  mca-data:
+  app-data:
   pg-data:
+  caddy-data:
+  caddy-config:

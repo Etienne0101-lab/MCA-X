@@ -38,9 +38,22 @@ class EdgeClient:
                     "status": "offline (no backend configured); records retained locally"}
         synced, errors = 0, []
         for rec in self.store.list_records(self.tenant)[:limit]:
-            payload = {k: rec[k] for k in ("domain_id","record_type","content","entity_ids",
-                       "epistemic_status","confidence","provenance","attributes","layer","importance")
+            payload = {k: rec[k] for k in ("record_id","domain_id","record_type","content",
+                       "entity_ids","epistemic_status","confidence","provenance",
+                       "attributes","relationships","dimensions","schema_version",
+                       "acl","layer","importance","valid_from","valid_until",
+                       "archived","superseded_by","created_at")
                        if k in rec}
+            # metadata-carrying vectors sync verbatim (envelope byte-for-byte)
+            payload["embeddings"] = [
+                {"record_id": row["record_id"], "space": row["space"],
+                 "vector": row["vector"],
+                 "metadata_envelope": row["metadata_envelope"],
+                 "metadata_hash": row["metadata_hash"]}
+                for space_id in ("euclidean-hash-v1", "poincare-hash-v1")
+                for row in self.store.embedding_rows(
+                    self.tenant, space_id, include_archived=True)
+                if row["record_id"] == rec["record_id"]]
             req = urllib.request.Request(self.backend_url + "/api/v1/memory/records",
                 data=json.dumps(payload).encode(),
                 headers={"Content-Type": "application/json",

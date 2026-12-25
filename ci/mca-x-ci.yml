@@ -1,5 +1,6 @@
 # GitHub Actions CI. NOTE: copy this file to .github/workflows/mca-x-ci.yml
 # in the repo (the connector used to push cannot write .github/workflows/).
+# Stephen: re-paste this updated file for the v0.3.0 docker + postgres jobs.
 name: MCA-X CI
 on: [push, pull_request]
 jobs:
@@ -15,13 +16,84 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Run tests (zero dependencies)
         run: python -m unittest discover -s tests -v
-      - name: Run benchmark
+      - name: Run benchmark (synthetic mechanism regression)
         run: python -m mca_x.benchmark
-      - name: Server smoke
+      - name: Server smoke (dev mode, seeded)
         run: |
-          MCA_X_AUTH_DISABLED=1 python -m mca_x --db /tmp/smoke.db serve --port 18765 --seed &
+          MCA_X_DEV_MODE=1 python -m mca_x --db /tmp/smoke.db serve --port 18765 --seed &
           sleep 2
           curl -sf http://127.0.0.1:18765/api/v1/health
+          curl -sf http://127.0.0.1:18765/api/v1/ready
           curl -sf -X POST http://127.0.0.1:18765/api/v1/reasoning/query \
             -H 'Content-Type: application/json' \
             -d '{"query":"Which dependency vulnerability affects Application A?"}'
+          curl -sf -X POST http://127.0.0.1:18765/api/v1/embeddings/search \
+            -H 'Content-Type: application/json' \
+            -d '{"query":"dependency vulnerability","top_k":3}'
+      - name: Fail-closed auth smoke (no keys, no dev mode -> refuse)
+        run: |
+          if timeout 5 python -m mca_x --db /tmp/smoke2.db serve --port 18766; then
+            echo "ERROR: server started without authentication"; exit 1
+          fi
+          echo "fail-closed ok"
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate compose production profile
+        env:
+          MCA_X_API_KEYS: ci-admin-key-1234567890:admin:default
+          POSTGRES_PASSWORD: ci-postgres-password
+          MCA_X_DOMAIN: localhost
+        run: docker compose config -q
+      - name: Build image
+        run: docker build -t mca-x:ci .
+      - name: Run container smoke (dev mode inside container only)
+        run: |
+          docker run -d --name mca-x-ci -e MCA_X_DEV_MODE=1 -p 18767:8765 mca-x:ci
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:18767/api/v1/health && break || sleep 2
+          done
+          curl -sf http://127.0.0.1:18767/api/v1/ready
+          curl -sf -X POST http://127.0.0.1:18767/api/v1/ingest \
+            -H 'Content-Type: application/json' \
+            -d '{"text":"MCA-X carries epistemic temporal provenance metadata on every vector.","source_uri":"ci://smoke"}'
+          curl -sf -X POST http://127.0.0.1:18767/api/v1/memory/search \
+            -H 'Content-Type: application/json' \
+            -d '{"query":"epistemic provenance metadata vector"}'
+          docker logs mca-x-ci
+          docker rm -f mca-x-ci
+
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: mca_x
+          POSTGRES_USER: mca_x
+          POSTGRES_PASSWORD: ci-postgres-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U mca_x -d mca_x"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+    env:
+      DATABASE_URL: postgresql://mca_x:ci-postgres-password@127.0.0.1:5432/mca_x
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install postgres extra
+        run: pip install -e '.[postgres]'
+      - name: Apply migrations 001+002
+        run: python -m mca_x migrate
+      - name: Postgres integration tests (pgvector + metadata filters)
+        run: python -m unittest tests.test_postgres_integration -v
+      - name: Backup/restore drill (pg_dump -> restore -> query)
+        run: |
+          PGPASSWORD=ci-postgres-password pg_dump -h 127.0.0.1 -U mca_x -d mca_x > /tmp/mca_x-ci-backup.sql
+          test -s /tmp/mca_x-ci-backup.sql
+          PGPASSWORD=ci-postgres-password psql -h 127.0.0.1 -U mca_x -d mca_x \
+            -c "SELECT count(*) FROM embeddings;"

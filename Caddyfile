@@ -1,0 +1,13 @@
+# Automatic HTTPS via Let's Encrypt for MCA_X_DOMAIN (DNS must point here).
+# For a bare IP / local test set MCA_X_DOMAIN=:80 (plain HTTP, no TLS).
+{$MCA_X_DOMAIN:localhost} {
+	encode gzip
+	reverse_proxy app:8765
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+	log {
+		output stdout
+		format json
+	}
+}

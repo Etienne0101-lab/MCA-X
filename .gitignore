@@ -7,3 +7,7 @@ dist/
 build/
 *.egg-info/
 .venv/
+*.db-wal
+*.db-shm
+eval-data/
+*.sql.bak

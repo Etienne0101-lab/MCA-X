@@ -159,7 +159,7 @@ def validate_record(domain: dict, record: dict) -> list[str]:
         errors.append("layer: must be 0..5")
     rtype = record.get("record_type")
     known = set((domain.get("type_definitions") or {}).keys())
-    if rtype and known and rtype not in known and rtype not in ("note","claim","observation","inference"):
+    if rtype and known and rtype not in known and rtype not in ("note","claim","observation","inference","document","document_chunk"):
         errors.append(f"record_type: '{rtype}' not in domain type definitions {sorted(known)}")
     a = _attrs(record)
 

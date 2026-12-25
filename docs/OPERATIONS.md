@@ -5,23 +5,23 @@ No install step: Python 3.11+ only.
 ```bash
 python3 -m mca_x seed                                   # demo data
 MCA_X_API_KEYS="s3cret:admin:default" python3 -m mca_x serve --port 8765
-# local dev: MCA_X_AUTH_DISABLED=1 python3 -m mca_x serve --seed
-docker compose up --build                               # CPU profile
-docker compose --profile postgres up --build            # + PostgreSQL/pgvector
-docker compose --profile gpu up                         # GPU inference stub
+# local dev only: MCA_X_DEV_MODE=1 python3 -m mca_x serve --seed
+cp .env.example .env   # fill in keys/password/domain
+./scripts/deploy.sh    # production: app + Postgres/pgvector + Caddy TLS
 ```
-Copy `.env.example` to `.env` for compose. Health: `GET /api/v1/health`;
-readiness = health + counts; metrics: `GET /api/v1/metrics`.
+Full runbook: docs/DEPLOYMENT.md. Health: `GET /api/v1/health`
+(liveness); readiness: `GET /api/v1/ready` (DB + embedding provider);
+metrics: `GET /api/v1/metrics` and `/api/v1/metrics/prometheus`.
 
 ## Backup / restore
 ```bash
-scripts/backup.sh /secure/mca_x-$(date +%F).db     # consistent online backup + sha256
-scripts/restore.sh /secure/mca_x-2026-12-25.db     # restore + re-init domains
-python3 -m mca_x export tenant-export.json         # logical export (JSON)
+scripts/backup.sh        # pg_dump (compose) or SQLite online backup + sha256
+scripts/restore.sh <backup.sql|backup.db>
+python3 -m mca_x export tenant-export.json         # logical export (JSON, envelopes included)
 ```
 Store backups encrypted and off-host; test restores on a schedule — an
-untested backup is a hypothesis. Postgres profile: `pg_dump` the
-`postgres` service volume the same way.
+untested backup is a hypothesis. SQLite backup/restore is tested
+locally; the pg_dump path is exercised in CI.
 
 ## Update / rollback
 1. Backup. 2. Pull new code / rebuild image (`docker compose build`).
@@ -33,11 +33,15 @@ databases in the founding line — verify with the test suite before relying
 on it.
 
 ## Scaling notes
-SQLite core is single-writer (fine for edge/single-node). For multi-writer
-or large corpora, move to the Postgres + pgvector profile
-(`database/postgres/001_init.sql`, HNSW index, optional RLS sketch) behind
-the same API. Kubernetes manifests in `k8s/` are optional; replicas >1
-require the Postgres profile first.
+SQLite profile is single-node (WAL, thread-safe serialized access; fine
+for edge/personal). Production profile: Postgres + pgvector
+(`database/postgres/001_init.sql` + `002_metadata_vectors.sql` — vector
+column, envelope JSONB, HNSW + epistemic/temporal/provenance filter
+indexes), same store interface, migrations auto-applied
+(`python3 -m mca_x migrate`). Kubernetes manifests in `k8s/` are
+optional; replicas >1 require the Postgres profile first. v0.1/v0.2
+SQLite databases upgrade in place on open (envelope backfill,
+idempotent).
 
 ## Observability
 `/metrics` (request/error counts, per-route counts, avg latency, store

@@ -342,14 +342,14 @@ class TestBenchmarkEdgeHardware(unittest.TestCase):
 class TestAPI(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        os.environ["MCA_X_AUTH_DISABLED"] = "1"
+        os.environ["MCA_X_DEV_MODE"] = "1"
         cls.server = make_server("127.0.0.1", 0, ":memory:", seed=True)
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
     @classmethod
     def tearDownClass(cls):
-        cls.server.shutdown(); os.environ.pop("MCA_X_AUTH_DISABLED", None)
+        cls.server.shutdown(); os.environ.pop("MCA_X_DEV_MODE", None)
     def call(self, method, path, body=None, headers=None):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", method=method,
             data=json.dumps(body).encode() if body is not None else None,
@@ -412,19 +412,19 @@ class TestAPI(unittest.TestCase):
 
 class TestAuth(unittest.TestCase):
     def test_auth_required_and_roles_and_tenant(self):
-        os.environ.pop("MCA_X_AUTH_DISABLED", None)
-        os.environ["MCA_X_API_KEYS"] = "readerkey:reader:tenant-a,writerkey:writer:tenant-a"
+        os.environ.pop("MCA_X_DEV_MODE", None)
+        os.environ["MCA_X_API_KEYS"] = "reader-key-123456:reader:tenant-a,writer-key-123456:writer:tenant-a"
         try:
             s = fresh(); gw = Gateway(s)
             with self.assertRaises(AuthError): gw.authenticate({})
-            role, tenant = gw.authenticate({"X-API-Key":"readerkey"})
+            role, tenant = gw.authenticate({"X-API-Key":"reader-key-123456"})
             self.assertEqual((role, tenant), ("reader","tenant-a"))
             with self.assertRaises(ForbiddenError): gw.authorize("reader", "writer")
-            status, _ = gw.handle("GET", "/api/v1/domains", {}, {}, {"X-API-Key":"readerkey"})
+            status, _ = gw.handle("GET", "/api/v1/domains", {}, {}, {"X-API-Key":"reader-key-123456"})
             self.assertEqual(status, 200)
             with self.assertRaises(ForbiddenError):
                 gw.handle("POST", "/api/v1/memory/records", {},
-                          {"domain_id":"general_knowledge","content":"x"}, {"X-API-Key":"readerkey"})
+                          {"domain_id":"general_knowledge","content":"x"}, {"X-API-Key":"reader-key-123456"})
         finally:
             os.environ.pop("MCA_X_API_KEYS", None)
 

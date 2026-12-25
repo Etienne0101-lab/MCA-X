@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.3.0 — Metadata-carrying vectors + real-world deployable (2026-12-25)
+- MetadataEnvelope on every representation: epistemic status, temporal
+  validity/supersession, provenance with append-only derivation chain,
+  domain/entities/relationships, layer/importance/ACL, schema+record
+  version, content hash, embedding space, integrity metadata_hash.
+- Dedicated embeddings table (SQLite + Postgres/pgvector 002): vector +
+  envelope JSON + indexed filter columns; both Euclidean and Poincaré
+  spaces; idempotent migration/backfill for v0.1/v0.2 databases (legacy
+  vectors preserved exactly).
+- Lifecycle sync atomic with record writes; stale/tampered vectors
+  excluded from search and flagged, never silently served; verify/repair.
+- `POST /api/v1/embeddings/search`: metadata-filtered vector search,
+  hits return score + full envelope + citation; reranking reads carried
+  metadata (no join-back; test-proven).
+- Same envelope on tensors (through slice/int8/low-rank), HDC bindings
+  (through cleanup/unbind), hyperedges/entities, export/backup/edge-sync
+  byte-for-byte.
+- Real embedding adapter (OpenAI-compatible: hosted/Ollama/llama.cpp/
+  vLLM; batching, retry, dimension validation, env-only keys) + optional
+  sentence-transformers extra; hashing = explicit dev/offline fallback
+  surfaced in /ready. Gemma embedding models rejected.
+- Production config fail-closed (MCA_X_DEV_MODE replaces the old
+  auth-disable flag), structured JSON logging, request size/time limits,
+  CORS allowlist, security headers, graceful shutdown, /health vs
+  /ready, Prometheus metrics.
+- Real ingestion CLI+API: txt/md/html/json/csv (+PDF extra), URLs with
+  provenance, chunking+overlap, hash dedup, incremental supersede,
+  never auto-VERIFIED.
+- SSE streaming inference; Postgres+pgvector backend implemented
+  (psycopg extra, migration runner, CI-gated integration tests).
+- Docker/compose production profile (app+pgvector+Caddy automatic TLS,
+  non-root, healthcheck, limits, log rotation), complete .env.example,
+  scripts/deploy.sh one-command, backup/restore both backends, CI
+  upgraded (test + docker smoke + postgres jobs; re-paste required).
+- Real-data eval harness (BEIR format) + fetch script; measured BEIR
+  SciFact full test set (5,183 docs/300 queries): P@5 0.133 vs 0.020
+  plain dense, recall 0.612 vs 0.096, tokens 278 vs 1,868, plain dense
+  faster. Synthetic benchmarks demoted to mechanism/regression, labelled.
+- Benchmark v3 (synthetic): metadata vectors vs plain dense — metadata
+  completeness 1.000 vs 0.000, stale-hit 0.000 vs 0.460.
+- Load smoke found+fixed shared-connection thread-safety bug; 16-client
+  smoke: 400 requests, 0 errors, p95 319 ms. 127 tests (3 CI-gated).
+- docs/DEPLOYMENT.md runbook.
+
 ## 0.2.0 — Demonstrated retrieval advantage (2026-12-25)
 - Structured reranking: domain-confidence weight, entity-match boost,
   epistemic weights (VERIFIED/OBSERVED up, HYPOTHETICAL strongly demoted,

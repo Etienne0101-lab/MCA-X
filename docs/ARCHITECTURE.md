@@ -111,8 +111,14 @@ hypergraph; a dedicated graph engine only if benchmarks justify it.
 - `server.py` — API gateway on stdlib `http.server`: all versioned REST
   endpoints, OpenAPI document, hashed API-key auth, RBAC
   (reader/writer/admin), tenant isolation, rate limiting, request tracing
-  IDs, audit log, metrics. Auth disabled only via explicit
-  `MCA_X_AUTH_DISABLED=1` dev flag, reported by `/health`.
+  IDs, audit log, metrics + Prometheus, `/ready`, security headers,
+  CORS allowlist, body-size/time limits, structured JSON logging,
+  graceful shutdown, SSE streaming. Fail-closed auth; disabled only via
+  explicit `MCA_X_DEV_MODE=1`, reported by `/health` + `/ready`.
+- `envelope.py` — MetadataEnvelope (below). `ingest.py` — real
+  ingestion. `config.py` — fail-closed settings. `pgstore.py` —
+  Postgres+pgvector backend, same store interface. `evaluate.py` —
+  real-corpus evaluation harness.
 - `edge.py` / `hardware.py` — Android-edge client (local SQLite memory,
   offline retrieval/validation, backend sync, graceful degradation) and
   hardware capability detection with CPU fallback. No custom GPU kernels:
@@ -128,3 +134,53 @@ intersection schema when ≥2 domains activate. 6. Context assembled under
 token budget, fenced as untrusted. 7. Inference via gateway with fallback.
 8. Optional structured-output validation. 9. Optional memory update as
 INFERRED with model provenance. 10. Trace persisted for audit.
+
+
+## Metadata-carrying vectors (v0.3.0)
+
+Dense-vector RAG normally carries no epistemic, temporal or provenance
+metadata — a bare vector cannot say whether it is contradicted, expired,
+or where it came from. In MCA-X **every representation carries the full
+envelope**, and search/reranking read metadata from the carried envelope,
+not by joining back to the record:
+
+```
+record ──write (one transaction)──> embeddings table row
+                                    ├─ vector (Euclidean / Poincaré / provider space)
+                                    ├─ metadata JSON = MetadataEnvelope
+                                    └─ indexed filter columns (domain, epistemic,
+                                       valid_from/until, source_id, archived)
+```
+
+| Envelope field | Meaning |
+|---|---|
+| `record_id`, `tenant_id`, `domain_id`, `entity_ids`, `record_type` | identity + scope |
+| `epistemic_status`, `confidence` | OBSERVED/INFERRED/HYPOTHETICAL/CONTRADICTED/UNKNOWN/VERIFIED; null until calibrated |
+| `temporal{valid_from, valid_until, recorded_at, superseded_by}` | validity window + supersession |
+| `provenance{source_id, source_type, source_uri, author, retrieved_at, derivation[]}` | origin + append-only derivation chain (ingest, update, consolidation, compression, backfill…) — never stripped |
+| `relationships`, `abstraction_level`, `memory_layer`, `importance`, `acl` | structure + retention + access |
+| `schema_version`, `record_version`, `content_hash`, `created_at`, `updated_at`, `archived` | versioning + staleness detection |
+| `embedding_space{space_id, geometry, model, version, dim}` | which space the vector lives in |
+| `metadata_hash` | SHA-256 over the canonical envelope; tamper-evident |
+
+Lifecycle sync is atomic with record writes (create/update/epistemic
+change/contradiction/supersede/archive/delete/consolidation). A vector
+whose envelope no longer matches its record (content hash / version /
+metadata hash) is **excluded from search and flagged stale**, never
+silently served; `verify_embeddings`/`repair_stale_embeddings` audit and
+re-embed. `POST /api/v1/embeddings/search` filters on the carried
+columns and returns score + full envelope + citation per hit. The same
+envelope rides tensor entries (intact through slicing/int8/low-rank),
+HDC/VSA bindings (intact through cleanup/unbinding), hyperedge/entity
+responses, export/backup/edge-sync (byte-for-byte round-trip), and
+provider-embedding vectors — swapping hashing → trained model changes
+only the space metadata. Postgres profile: `embeddings` table with
+pgvector column + envelope JSONB + HNSW/filter indexes
+(`database/postgres/002_metadata_vectors.sql`).
+
+## Backends
+
+One store interface, two backends: SQLite (zero-dependency, single-node,
+WAL, thread-safe serialized access) and PostgreSQL+pgvector (production
+profile, psycopg optional extra, migration runner). Retrieval,
+orchestration and the API are backend-agnostic.

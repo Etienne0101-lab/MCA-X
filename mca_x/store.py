@@ -9,6 +9,7 @@ from __future__ import annotations
 import json, math, os, sqlite3, threading, time
 from . import domains as domain_mod
 from . import embeddings as emb
+from . import envelope as env_mod
 from . import tensors as tensor_mod
 from .util import (EPISTEMIC_STATUSES, NotFoundError, ValidationError, canonical_json,
                    content_tokens, new_id, now_iso, sha256_hex)
@@ -23,13 +24,28 @@ CREATE TABLE IF NOT EXISTS records(
   epistemic_status TEXT, confidence REAL, provenance TEXT, relationships TEXT,
   schema_version TEXT, acl TEXT, layer INTEGER, importance REAL,
   valid_from TEXT, valid_until TEXT, archived INTEGER DEFAULT 0,
-  version INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT, embedding TEXT);
+  version INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT, embedding TEXT,
+  superseded_by TEXT);
 CREATE INDEX IF NOT EXISTS idx_records_domain ON records(tenant_id, domain_id, archived);
+CREATE TABLE IF NOT EXISTS embeddings(
+  record_id TEXT, tenant_id TEXT, space_id TEXT, geometry TEXT, model TEXT,
+  space_version TEXT, dim INTEGER, vector TEXT, metadata TEXT, metadata_hash TEXT,
+  domain_id TEXT, epistemic_status TEXT, valid_from TEXT, valid_until TEXT,
+  source_id TEXT, archived INTEGER DEFAULT 0, content_hash TEXT,
+  record_version INTEGER, stale INTEGER DEFAULT 0,
+  created_at TEXT, updated_at TEXT,
+  PRIMARY KEY(record_id, space_id));
+CREATE INDEX IF NOT EXISTS idx_emb_filter ON embeddings(
+  tenant_id, space_id, domain_id, epistemic_status, archived, stale);
+CREATE INDEX IF NOT EXISTS idx_emb_temporal ON embeddings(tenant_id, valid_from, valid_until);
+CREATE INDEX IF NOT EXISTS idx_emb_source ON embeddings(tenant_id, source_id);
 CREATE TABLE IF NOT EXISTS record_versions(
   record_id TEXT, version INTEGER, snapshot TEXT, changed_at TEXT, PRIMARY KEY(record_id, version));
 CREATE TABLE IF NOT EXISTS entities(
   entity_id TEXT PRIMARY KEY, tenant_id TEXT, domain_id TEXT, name TEXT, entity_type TEXT,
-  attributes TEXT, created_at TEXT, updated_at TEXT, version INTEGER DEFAULT 1);
+  attributes TEXT, created_at TEXT, updated_at TEXT, version INTEGER DEFAULT 1,
+  epistemic_status TEXT DEFAULT 'UNKNOWN', provenance TEXT DEFAULT '{}',
+  valid_from TEXT, valid_until TEXT);
 CREATE TABLE IF NOT EXISTS hyperedges(
   hyperedge_id TEXT PRIMARY KEY, tenant_id TEXT, domain_id TEXT, relation_type TEXT,
   directed INTEGER, causal INTEGER, epistemic_status TEXT, evidence TEXT, provenance TEXT,
@@ -41,7 +57,7 @@ CREATE INDEX IF NOT EXISTS idx_members_entity ON hyperedge_members(entity_id);
 CREATE TABLE IF NOT EXISTS tensors(
   tensor_id TEXT PRIMARY KEY, tenant_id TEXT, domain_id TEXT, name TEXT, shape TEXT,
   representation TEXT, data TEXT, coordinates TEXT, compression TEXT, provenance TEXT,
-  integrity TEXT, version INTEGER DEFAULT 1, created_at TEXT);
+  integrity TEXT, version INTEGER DEFAULT 1, created_at TEXT, metadata TEXT);
 CREATE TABLE IF NOT EXISTS audit_log(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, tenant_id TEXT, actor TEXT,
   action TEXT, detail TEXT, trace_id TEXT);
@@ -52,20 +68,169 @@ CREATE TABLE IF NOT EXISTS retrieval_traces(
 """
 
 class Store:
+    backend_name = "sqlite"
+    def __getattribute__(self, name):
+        # Thread safety: one shared DB connection; serialize every method
+        # call (RLock, so nested calls from the same thread are fine).
+        # Found by the v0.3.0 load smoke (sqlite3.InterfaceError under
+        # parallel clients). SQLite profile is single-node by design;
+        # Postgres profile serializes per process — scale with replicas.
+        attr = object.__getattribute__(self, name)
+        if name.startswith("__") or not callable(attr) or \
+                not hasattr(type(self), name):
+            return attr
+        try:
+            lock = object.__getattribute__(self, "_lock")
+        except AttributeError:
+            return attr
+        def locked(*args, **kwargs):
+            with lock:
+                return attr(*args, **kwargs)
+        return locked
+
     def __init__(self, path: str = ":memory:"):
         self.path = path
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
+        if path != ":memory:":
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA busy_timeout=30000")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
         self._lock = threading.RLock()
         self._cache = {}  # read caches, invalidated on every write
+        self._verified_envelopes = set()  # sha256(metadata json) already verified
         with self._lock:
             self.conn.executescript(SCHEMA)
+            self._migrate()
             self.conn.commit()
 
+    # ---------------- schema migration / backfill (v0.3.0) ----------------
+    def _add_column(self, table, column, decl):
+        cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+        if column not in cols:
+            self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+    def _migrate(self):
+        """Upgrade v0.1/v0.2 databases in place, idempotently: add new
+        columns and backfill a metadata-carrying vector row per record per
+        space from the legacy bare {space, vector} blob + record metadata.
+        Re-running is a no-op for rows that already exist."""
+        self._add_column("records", "superseded_by", "TEXT")
+        self._add_column("entities", "epistemic_status", "TEXT DEFAULT 'UNKNOWN'")
+        self._add_column("entities", "provenance", "TEXT DEFAULT '{}'")
+        self._add_column("entities", "valid_from", "TEXT")
+        self._add_column("entities", "valid_until", "TEXT")
+        self._add_column("tensors", "metadata", "TEXT")
+        self.backfill_embeddings()
+
+    def backfill_embeddings(self) -> dict:
+        """Create envelope-carrying rows for records that lack them.
+        Idempotent; legacy Euclidean vectors are preserved exactly, the
+        Poincaré row is derived from content."""
+        created = 0
+        rows = self.conn.execute("SELECT * FROM records").fetchall()
+        for row in rows:
+            rec = self._row_to_record(row)
+            have = {r["space_id"] for r in self.conn.execute(
+                "SELECT space_id FROM embeddings WHERE record_id=?", (rec["record_id"],))}
+            legacy = None
+            if row["embedding"]:
+                try: legacy = json.loads(row["embedding"])
+                except Exception: legacy = None
+            for space_id in ("euclidean-hash-v1", "poincare-hash-v1"):
+                if space_id in have: continue
+                if space_id == "euclidean-hash-v1" and legacy and legacy.get("vector"):
+                    vector = legacy["vector"]
+                    space = legacy.get("space") or emb.SPACES[space_id]
+                else:
+                    e = emb.embed(rec["content"], space_id)
+                    vector, space = e["vector"], e["space"]
+                env = env_mod.build_envelope(
+                    rec, space,
+                    derivation_event={"event": "envelope_backfill",
+                                      "from": "legacy_bare_vector" if legacy else "record",
+                                      "at": now_iso()})
+                self._upsert_embedding_row(rec, space, vector, env)
+                created += 1
+        return {"backfilled_embedding_rows": created, "records_seen": len(rows)}
+
+    def _upsert_embedding_row(self, rec, space, vector, env):
+        prov = env.get("provenance") or {}
+        temporal = env.get("temporal") or {}
+        ts = now_iso()
+        self.conn.execute("""INSERT OR REPLACE INTO embeddings VALUES
+          (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+          (rec["record_id"], rec.get("tenant_id", "default"), space["space_id"],
+           space.get("geometry"), space.get("model"), str(space.get("version", "1")),
+           space.get("dim", len(vector)), canonical_json(vector),
+           canonical_json(env), env["metadata_hash"], env.get("domain_id"),
+           env.get("epistemic_status"), temporal.get("valid_from"),
+           temporal.get("valid_until"), prov.get("source_id"),
+           1 if env.get("archived") else 0, env.get("content_hash"),
+           env.get("record_version"), 0, env.get("created_at") or ts, ts))
+
+    def _sync_embeddings(self, rec, supplied=None):
+        """Atomically (caller's transaction) write envelope-carrying vectors
+        for both built-in spaces plus any supplied adapter spaces. A
+        supplied envelope that verifies and matches the content is stored
+        verbatim (export/edge-sync round-trip); otherwise rebuilt."""
+        supplied_by_space = {}
+        for item in supplied or []:
+            if isinstance(item, dict) and item.get("space"):
+                supplied_by_space[item["space"].get("space_id")] = item
+        for space_id in ("euclidean-hash-v1", "poincare-hash-v1"):
+            item = supplied_by_space.pop(space_id, None)
+            if item and self._supplied_envelope_ok(item, rec):
+                self._upsert_embedding_row(rec, item["space"], item["vector"],
+                                           item["metadata_envelope"])
+            else:
+                e = emb.embed(rec["content"], space_id)
+                env = env_mod.build_envelope(rec, e["space"])
+                self._upsert_embedding_row(rec, e["space"], e["vector"], env)
+        supplied_trained = False
+        for space_id, item in supplied_by_space.items():  # trained-model spaces
+            if item.get("vector") and self._supplied_envelope_ok(item, rec):
+                self._upsert_embedding_row(rec, item["space"], item["vector"],
+                                           item["metadata_envelope"])
+                supplied_trained = True
+        if not supplied_trained:
+            # Real embedding provider (hosted/Ollama/llama.cpp/vLLM/local ST):
+            # store its vector in its own space with the identical envelope.
+            # Failure keeps hashing rows; /ready surfaces provider status.
+            try:
+                adapter = emb.embedding_adapter_from_env()
+                if adapter is not None:
+                    item = adapter.embed_one(rec["content"], rec)
+                    self._upsert_embedding_row(rec, item["space"], item["vector"],
+                                               item["metadata_envelope"])
+            except Exception:
+                pass
+
+    @staticmethod
+    def _supplied_envelope_ok(item, rec) -> bool:
+        env = item.get("metadata_envelope") or {}
+        return (not env_mod.verify_envelope(env)
+                and env.get("record_id") == rec.get("record_id")
+                and env.get("content_hash") == env_mod.content_hash(rec.get("content", "")))
+
     def close(self): self.conn.close()
+    def ping(self) -> bool:
+        try:
+            self.conn.execute("SELECT 1").fetchone(); return True
+        except Exception:
+            return False
     def _invalidate(self): self._cache.clear()
+    def _envelope_intact(self, metadata_json: str) -> bool:
+        digest = sha256_hex(metadata_json)
+        if digest in self._verified_envelopes: return True
+        try:
+            ok = not env_mod.verify_envelope(json.loads(metadata_json))
+        except Exception:
+            ok = False
+        if ok: self._verified_envelopes.add(digest)
+        return ok
     def _audit(self, tenant, actor, action, detail, trace_id=""):
         self._invalidate()
         self.conn.execute("INSERT INTO audit_log(ts,tenant_id,actor,action,detail,trace_id) VALUES(?,?,?,?,?,?)",
@@ -130,6 +295,13 @@ class Store:
         if not domain_id: raise ValidationError("domain_id: required")
         domain = self.get_domain(domain_id, tenant)
         rec = dict(record)
+        supplied_embeddings = rec.pop("embeddings", None) or rec.pop("metadata_embeddings", None)
+        single_env = rec.pop("metadata_envelope", None)
+        if single_env and not supplied_embeddings:
+            supplied_embeddings = [{"space": single_env.get("embedding_space"),
+                                    "vector": rec.pop("embedding_vector", None),
+                                    "metadata_envelope": single_env}]
+        rec.pop("embedding_vector", None)
         rec.setdefault("record_type", "note")
         rec.setdefault("epistemic_status", "UNKNOWN")
         rec.setdefault("confidence", None)  # uncalibrated until measured
@@ -152,21 +324,38 @@ class Store:
         embedding = emb.embed(rec["content"], "euclidean-hash-v1")
         ts = now_iso()
         with self._lock:
-            exists = self.conn.execute("SELECT version FROM records WHERE record_id=?", (record_id,)).fetchone()
+            exists = self.conn.execute(
+                "SELECT version, created_at, provenance FROM records WHERE record_id=?",
+                (record_id,)).fetchone()
             version = (exists["version"] + 1) if exists else 1
+            if exists and not supplied_embeddings:
+                # provenance derivation is append-only across updates
+                prov = dict(rec.get("provenance") or {})
+                prior = []
+                try: prior = (json.loads(exists["provenance"] or "{}").get("derivation") or [])
+                except Exception: pass
+                prov["derivation"] = list(prov.get("derivation") or prior) + [
+                    {"event": "record_update", "previous_version": exists["version"],
+                     "actor": actor, "at": ts}]
+                rec["provenance"] = prov
             rec.update({"record_id": record_id, "tenant_id": tenant, "version": version,
-                        "created_at": rec.get("created_at") or ts, "updated_at": ts,
-                        "embedding_ref": {"space_id": "euclidean-hash-v1"}})
+                        "created_at": rec.get("created_at") or (exists["created_at"] if exists else ts),
+                        "updated_at": ts,
+                        "embedding_ref": {"space_id": "euclidean-hash-v1",
+                                          "spaces": ["euclidean-hash-v1", "poincare-hash-v1"]}})
             self.conn.execute("""INSERT OR REPLACE INTO records VALUES
-              (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+              (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
               (record_id, tenant, domain_id, rec["record_type"], rec["content"],
                canonical_json(rec["entity_ids"]), canonical_json(dims), canonical_json(rec["attributes"]),
                rec["epistemic_status"], rec["confidence"], canonical_json(rec["provenance"]),
                canonical_json(rec["relationships"]), str(rec["schema_version"]), canonical_json(rec["acl"]),
                rec["layer"], float(rec["importance"]), rec.get("valid_from"), rec.get("valid_until"),
-               1 if rec.get("archived") else 0, version, rec["created_at"], ts, canonical_json(embedding)))
+               1 if rec.get("archived") else 0, version, rec["created_at"], ts,
+               canonical_json(embedding), rec.get("superseded_by")))
             self.conn.execute("INSERT OR REPLACE INTO record_versions VALUES(?,?,?,?)",
                               (record_id, version, canonical_json(rec), ts))
+            # envelope-carrying vectors, same transaction as the record write
+            self._sync_embeddings(rec, supplied_embeddings)
             self._audit(tenant, actor, "memory.create", {"record_id": record_id, "domain_id": domain_id})
             self.conn.commit()
         return self.get_record(record_id, tenant)
@@ -175,7 +364,8 @@ class Store:
         r = dict(row)
         for f in ("entity_ids","dimensions","attributes","provenance","relationships","acl"):
             r[f] = json.loads(r[f] or ("[]" if f in ("entity_ids","relationships") else "{}"))
-        r["embedding_ref"] = {"space_id": "euclidean-hash-v1"}
+        r["embedding_ref"] = {"space_id": "euclidean-hash-v1",
+                              "spaces": ["euclidean-hash-v1", "poincare-hash-v1"]}
         r.pop("embedding", None)
         r["archived"] = bool(r["archived"])
         return r
@@ -184,7 +374,57 @@ class Store:
         row = self.conn.execute("SELECT * FROM records WHERE record_id=? AND tenant_id=?",
                                 (record_id, tenant)).fetchone()
         if not row: raise NotFoundError(f"record '{record_id}' not found")
-        return self._row_to_record(row)
+        rec = self._row_to_record(row)
+        env = self.get_envelope(record_id, tenant=tenant)
+        if env: rec["metadata_envelope"] = env
+        return rec
+
+    # ---------------- lifecycle sync (v0.3.0) ----------------
+    def update_record(self, record_id, changes: dict, tenant="default", actor="system"):
+        rec = self.get_record(record_id, tenant)
+        rec.pop("metadata_envelope", None)
+        rec.update(changes); rec["record_id"] = record_id
+        return self.create_record(rec, tenant=tenant, actor=actor)
+
+    def set_epistemic_status(self, record_id, status, tenant="default", actor="system"):
+        if status not in EPISTEMIC_STATUSES: raise ValidationError("epistemic_status: invalid")
+        return self.update_record(record_id, {"epistemic_status": status}, tenant, actor)
+
+    def mark_contradicted(self, record_id, tenant="default", actor="system"):
+        return self.set_epistemic_status(record_id, "CONTRADICTED", tenant, actor)
+
+    def mark_contradictions(self, tenant="default", actor="system"):
+        """Explicitly mark detected contradictions CONTRADICTED (envelopes
+        sync in the same transaction via update_record). Detection alone
+        (detect_contradictions / search) never mutates epistemic state."""
+        marked = []
+        for c in self.detect_contradictions(tenant):
+            try:
+                rec = self.get_record(c["record_id"], tenant)
+            except NotFoundError:
+                continue
+            if rec["epistemic_status"] != "CONTRADICTED":
+                self.mark_contradicted(c["record_id"], tenant, actor)
+                marked.append(c["record_id"])
+        return {"marked_contradicted": marked}
+
+    def archive_record(self, record_id, tenant="default", actor="system"):
+        return self.update_record(record_id, {"archived": True, "layer": 5}, tenant, actor)
+
+    def supersede_record(self, old_id, new_record: dict, tenant="default", actor="system"):
+        """Create the replacement, then temporally close the old record:
+        valid_until=now, superseded_by=<new id>, archived. Both envelopes
+        update atomically with their record writes; derivation appends."""
+        new = self.create_record(new_record, tenant=tenant, actor=actor)
+        old = self.get_record(old_id, tenant); old.pop("metadata_envelope", None)
+        prov = dict(old.get("provenance") or {})
+        prov["derivation"] = list(prov.get("derivation") or []) + [
+            {"event": "superseded", "superseded_by": new["record_id"], "at": now_iso()}]
+        old.update({"valid_until": old.get("valid_until") or now_iso()[:10],
+                    "superseded_by": new["record_id"], "archived": True,
+                    "provenance": prov})
+        superseded = self.create_record(old, tenant=tenant, actor=actor)
+        return {"new_record": new, "superseded_record": superseded}
 
     def record_versions(self, record_id, tenant="default"):
         self.get_record(record_id, tenant)
@@ -206,31 +446,243 @@ class Store:
         return [dict(r) for r in out]
 
     def _embeddings_for(self, tenant, domain_ids=None):
+        """Euclidean vectors + carried envelopes from the embeddings table
+        (no join back to records for metadata)."""
         key = ("emb", tenant, tuple(domain_ids) if domain_ids else None)
         if key in self._cache: return self._cache[key]
-        q = "SELECT record_id, embedding FROM records WHERE tenant_id=? AND archived=0"
+        q = ("SELECT * FROM embeddings WHERE tenant_id=? AND space_id='euclidean-hash-v1' "
+             "AND archived=0 AND stale=0")
         args = [tenant]
         if domain_ids:
             q += f" AND domain_id IN ({','.join('?'*len(domain_ids))})"; args += list(domain_ids)
-        out = {r["record_id"]: json.loads(r["embedding"]) for r in self.conn.execute(q, args).fetchall()}
+        out = {}
+        for r in self.conn.execute(q, args).fetchall():
+            if not self._envelope_intact(r["metadata"]): continue  # tampered: never served
+            env = json.loads(r["metadata"])
+            out[r["record_id"]] = {"space": env["embedding_space"],
+                                   "vector": json.loads(r["vector"]),
+                                   "metadata_envelope": env,
+                                   "metadata_hash": r["metadata_hash"]}
         self._cache[key] = out
         return out
+
+    def embedding_rows(self, tenant="default", space_id="euclidean-hash-v1",
+                       include_archived=False, include_stale=False):
+        q = "SELECT * FROM embeddings WHERE tenant_id=? AND space_id=?"
+        args = [tenant, space_id]
+        if not include_archived: q += " AND archived=0"
+        if not include_stale: q += " AND stale=0"
+        out = []
+        for r in self.conn.execute(q, args).fetchall():
+            d = dict(r)
+            d["vector"] = json.loads(d["vector"])
+            d["metadata_envelope"] = json.loads(d.pop("metadata"))
+            d["archived"] = bool(d["archived"]); d["stale"] = bool(d["stale"])
+            d["space"] = d["metadata_envelope"].get("embedding_space") or {
+                "space_id": d["space_id"], "geometry": d["geometry"],
+                "model": d["model"], "version": d["space_version"], "dim": d["dim"]}
+            out.append(d)
+        return out
+
+    def get_envelope(self, record_id, space_id="euclidean-hash-v1", tenant="default"):
+        row = self.conn.execute(
+            "SELECT metadata FROM embeddings WHERE record_id=? AND space_id=? AND tenant_id=?",
+            (record_id, space_id, tenant)).fetchone()
+        return json.loads(row["metadata"]) if row else None
+
+    def verify_embeddings(self, tenant="default") -> dict:
+        """Audit envelopes against records: content_hash / record_version /
+        metadata_hash mismatch marks the vector stale (excluded from
+        search, flagged) — never silently served."""
+        stale, checked = [], 0
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT e.record_id, e.space_id, e.metadata, e.content_hash, "
+                "e.record_version, r.content, r.version FROM embeddings e "
+                "LEFT JOIN records r ON r.record_id=e.record_id WHERE e.tenant_id=?",
+                (tenant,)).fetchall()
+            for r in rows:
+                checked += 1
+                env = json.loads(r["metadata"])
+                bad = (bool(env_mod.verify_envelope(env)) or r["content"] is None
+                       or env.get("content_hash") != env_mod.content_hash(r["content"] or "")
+                       or env.get("record_version") != r["version"]
+                       or r["content_hash"] != env.get("content_hash")
+                       or r["record_version"] != env.get("record_version"))
+                self.conn.execute(
+                    "UPDATE embeddings SET stale=? WHERE record_id=? AND space_id=?",
+                    (1 if bad else 0, r["record_id"], r["space_id"]))
+                if bad: stale.append({"record_id": r["record_id"], "space_id": r["space_id"]})
+            self._invalidate(); self.conn.commit()
+        return {"checked": checked, "stale": stale}
+
+    def repair_stale_embeddings(self, tenant="default", actor="system") -> dict:
+        """Re-embed stale vectors from their records (derivation appended)."""
+        report = self.verify_embeddings(tenant)
+        repaired = []
+        with self._lock:
+            for item in report["stale"]:
+                row = self.conn.execute("SELECT * FROM records WHERE record_id=? AND tenant_id=?",
+                                        (item["record_id"], tenant)).fetchone()
+                if not row:  # orphan vector: remove it
+                    self.conn.execute("DELETE FROM embeddings WHERE record_id=? AND space_id=?",
+                                      (item["record_id"], item["space_id"]))
+                    continue
+                rec = self._row_to_record(row)
+                prov = dict(rec.get("provenance") or {})
+                prov["derivation"] = list(prov.get("derivation") or []) + [
+                    {"event": "stale_vector_reembedded", "space_id": item["space_id"],
+                     "at": now_iso()}]
+                rec["provenance"] = prov
+                self.conn.execute("UPDATE records SET provenance=? WHERE record_id=?",
+                                  (canonical_json(prov), rec["record_id"]))
+                self._sync_embeddings(rec)
+                repaired.append(item["record_id"])
+            self._audit(tenant, actor, "embeddings.repair_stale", {"repaired": len(repaired)})
+            self.conn.commit()
+        return {"stale_found": len(report["stale"]), "repaired": sorted(set(repaired))}
+
+    def search_embeddings(self, query=None, vector=None, tenant="default",
+                          space_id="euclidean-hash-v1", top_k=8, domain_ids=None,
+                          epistemic_statuses=None, as_of=None, source_id=None,
+                          include_contradicted=False, include_archived=False,
+                          include_hypothetical=True) -> dict:
+        """Metadata-carrying vector search: filters apply on the carried
+        envelope columns; every hit returns score + full envelope +
+        citation. No join back to records for metadata. Stale/tampered
+        rows are excluded and counted, never served."""
+        if vector is None:
+            if not query: raise ValidationError("query or vector: required")
+            q = emb.embed(query, space_id); vector, qspace = q["vector"], q["space"]
+        else:
+            qspace = emb.SPACES.get(space_id) or {"space_id": space_id,
+                        "geometry": "euclidean", "model": "external",
+                        "version": "1", "dim": len(vector)}
+        reference = str(as_of) if as_of else None
+        q = "SELECT * FROM embeddings WHERE tenant_id=? AND space_id=?"
+        args = [tenant, space_id]
+        if not include_archived: q += " AND archived=0"
+        if domain_ids:
+            q += f" AND domain_id IN ({','.join('?'*len(domain_ids))})"; args += list(domain_ids)
+        if epistemic_statuses:
+            q += f" AND epistemic_status IN ({','.join('?'*len(epistemic_statuses))})"
+            args += list(epistemic_statuses)
+        elif not include_contradicted:
+            q += " AND epistemic_status != 'CONTRADICTED'"
+        if not include_hypothetical:
+            q += " AND epistemic_status != 'HYPOTHETICAL'"
+        if source_id:
+            q += " AND source_id=?"; args.append(source_id)
+        if reference:
+            q += (" AND (valid_from IS NULL OR valid_from<=?) "
+                  "AND (valid_until IS NULL OR valid_until>=?)")
+            args += [reference, reference]
+        hits, stale_excluded = [], 0
+        for r in self.conn.execute(q, args).fetchall():
+            env = json.loads(r["metadata"])
+            if r["stale"] or not self._envelope_intact(r["metadata"]) \
+                    or env.get("content_hash") != r["content_hash"] \
+                    or env.get("record_version") != r["record_version"]:
+                stale_excluded += 1; continue
+            vec = json.loads(r["vector"])
+            space = env.get("embedding_space") or qspace
+            emb.check_compatible({**qspace, "dim": len(vector)},
+                                 {**space, "dim": len(vec)})
+            if space.get("geometry") == "poincare":
+                score = 1.0/(1.0 + emb.poincare_distance(vector, vec))
+            else:
+                score = emb.cosine(vector, vec)
+            hits.append({"record_id": r["record_id"], "score": round(score, 6),
+                         "space_id": space_id, "metadata_envelope": env,
+                         "metadata_hash": r["metadata_hash"],
+                         "citation": env_mod.citation(env),
+                         "epistemic_status": env["epistemic_status"],
+                         "domain_id": env["domain_id"],
+                         "provenance": env["provenance"],
+                         "temporal": env["temporal"]})
+        hits.sort(key=lambda h: -h["score"])
+        return {"space_id": space_id, "hits": hits[:top_k],
+                "stale_excluded": stale_excluded,
+                "filters": {"domain_ids": domain_ids,
+                            "epistemic_statuses": epistemic_statuses,
+                            "as_of": as_of, "source_id": source_id,
+                            "include_contradicted": include_contradicted,
+                            "include_archived": include_archived}}
 
     def delete_record(self, record_id, tenant="default", actor="system"):
         self.get_record(record_id, tenant)
         with self._lock:
             self.conn.execute("DELETE FROM records WHERE record_id=? AND tenant_id=?", (record_id, tenant))
             self.conn.execute("DELETE FROM record_versions WHERE record_id=?", (record_id,))
+            self.conn.execute("DELETE FROM embeddings WHERE record_id=? AND tenant_id=?",
+                              (record_id, tenant))
             self._audit(tenant, actor, "memory.delete", {"record_id": record_id})
             self.conn.commit()
         return {"deleted": record_id}
 
     def export_tenant(self, tenant="default"):
+        """Logical export incl. metadata-carrying embedding rows (vector +
+        envelope). import_tenant restores envelopes byte-for-byte
+        (canonical JSON equality)."""
+        embeddings = []
+        for space_id in ("euclidean-hash-v1", "poincare-hash-v1"):
+            for row in self.embedding_rows(tenant, space_id, include_archived=True,
+                                           include_stale=True):
+                embeddings.append({"record_id": row["record_id"], "space": row["space"],
+                                   "vector": row["vector"],
+                                   "metadata_envelope": row["metadata_envelope"],
+                                   "metadata_hash": row["metadata_hash"]})
+        # adapter spaces too
+        extra = {r["space_id"] for r in self.conn.execute(
+            "SELECT DISTINCT space_id FROM embeddings WHERE tenant_id=?", (tenant,))}
+        for space_id in sorted(extra - {"euclidean-hash-v1", "poincare-hash-v1"}):
+            for row in self.embedding_rows(tenant, space_id, include_archived=True,
+                                           include_stale=True):
+                embeddings.append({"record_id": row["record_id"], "space": row["space"],
+                                   "vector": row["vector"],
+                                   "metadata_envelope": row["metadata_envelope"],
+                                   "metadata_hash": row["metadata_hash"]})
         return {"tenant_id": tenant, "exported_at": now_iso(),
+                "export_schema_version": "2",
                 "domains": self.list_domains(tenant),
                 "records": self.list_records(tenant, include_archived=True),
                 "entities": self.list_entities(tenant),
-                "hyperedges": self.list_hyperedges(tenant)}
+                "hyperedges": self.list_hyperedges(tenant),
+                "embeddings": embeddings,
+                "tensors": self.list_tensors(tenant)}
+
+    def import_tenant(self, data: dict, tenant=None, actor="system"):
+        """Restore an export_tenant payload. Records are re-created through
+        the normal validated path but supplied envelopes that verify are
+        stored verbatim — envelope canonical JSON round-trips exactly."""
+        tenant = tenant or data.get("tenant_id", "default")
+        for d in data.get("domains") or []:
+            self.upsert_domain(d, tenant=tenant, actor=actor)
+        for e in data.get("entities") or []:
+            e = {k: v for k, v in e.items() if k not in ("metadata_envelope", "depth")}
+            self.create_entity(e, tenant=tenant, actor=actor)
+        by_record = {}
+        for item in data.get("embeddings") or []:
+            by_record.setdefault(item["record_id"], []).append(item)
+        imported = 0
+        for rec in data.get("records") or []:
+            rec = {k: v for k, v in rec.items()
+                   if k not in ("metadata_envelope", "embedding_ref", "tenant_id",
+                                "version", "updated_at")}
+            if by_record.get(rec.get("record_id")):
+                rec["embeddings"] = by_record[rec["record_id"]]
+            self.create_record(rec, tenant=tenant, actor=actor); imported += 1
+        for edge in data.get("hyperedges") or []:
+            edge = {k: v for k, v in edge.items() if k != "metadata_envelope"}
+            self.create_hyperedge(edge, tenant=tenant, actor=actor)
+        return {"tenant_id": tenant, "records_imported": imported}
+
+    def list_tensors(self, tenant="default"):
+        out = []
+        for r in self.conn.execute("SELECT tensor_id FROM tensors WHERE tenant_id=?",
+                                   (tenant,)).fetchall():
+            out.append(self.query_tensor(r["tensor_id"], tenant=tenant))
+        return out
 
     # contradiction / consolidation / retention
     def detect_contradictions(self, tenant="default"):
@@ -271,7 +723,16 @@ class Store:
                 age_days = max(0.0, (now - created)/86400.0)
                 effective = r["importance"] * (0.5 ** (age_days/decay_half_life_days))
                 if effective < archive_below and r["epistemic_status"] not in ("VERIFIED",):
-                    self.conn.execute("UPDATE records SET archived=1, layer=5 WHERE record_id=?", (r["record_id"],))
+                    prov = dict(r.get("provenance") or {})
+                    prov["derivation"] = list(prov.get("derivation") or []) + [
+                        {"event": "consolidation_archive", "effective_importance": round(effective, 6),
+                         "at": now_iso()}]
+                    self.conn.execute(
+                        "UPDATE records SET archived=1, layer=5, provenance=? WHERE record_id=?",
+                        (canonical_json(prov), r["record_id"]))
+                    rec = {**r, "archived": True, "layer": 5, "provenance": prov,
+                           "tenant_id": tenant}
+                    self._sync_embeddings(rec)  # envelope archived+derivation, same txn
                     archived.append(r["record_id"])
                 elif abs(effective - r["importance"]) > 1e-9:
                     decayed += 1
@@ -291,10 +752,14 @@ class Store:
                                        (entity_id, tenant)).fetchone()
             version = exists["version"]+1 if exists else 1
             created = exists["created_at"] if exists else ts
-            self.conn.execute("INSERT OR REPLACE INTO entities VALUES(?,?,?,?,?,?,?,?,?)",
+            status = entity.get("epistemic_status", "UNKNOWN")
+            if status not in EPISTEMIC_STATUSES: raise ValidationError("epistemic_status: invalid")
+            self.conn.execute("INSERT OR REPLACE INTO entities VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (entity_id, tenant, entity.get("domain_id"), entity["name"],
                  entity.get("entity_type","entity"), canonical_json(entity.get("attributes") or {}),
-                 created, ts, version))
+                 created, ts, version, status,
+                 canonical_json(entity.get("provenance") or {}),
+                 entity.get("valid_from"), entity.get("valid_until")))
             self._audit(tenant, actor, "hypergraph.entity", {"entity_id": entity_id})
             self.conn.commit()
         return self.get_entity(entity_id, tenant)
@@ -303,13 +768,28 @@ class Store:
         row = self.conn.execute("SELECT * FROM entities WHERE entity_id=? AND tenant_id=?",
                                 (entity_id, tenant)).fetchone()
         if not row: raise NotFoundError(f"entity '{entity_id}' not found")
-        e = dict(row); e["attributes"] = json.loads(e["attributes"] or "{}"); return e
+        return self._entity_dict(row)
+
+    def _entity_dict(self, row):
+        e = dict(row)
+        e["attributes"] = json.loads(e["attributes"] or "{}")
+        e["provenance"] = json.loads(e.get("provenance") or "{}")
+        e["metadata_envelope"] = env_mod.build_generic_envelope(
+            "entity", e["entity_id"], tenant_id=e["tenant_id"],
+            domain_id=e.get("domain_id"),
+            epistemic_status=e.get("epistemic_status") or "UNKNOWN",
+            provenance=e["provenance"], valid_from=e.get("valid_from"),
+            valid_until=e.get("valid_until"), recorded_at=e.get("created_at"),
+            entity_ids=[e["entity_id"]], record_type=e.get("entity_type"),
+            content=e.get("name", ""), created_at=e.get("created_at"),
+            updated_at=e.get("updated_at"), record_version=e.get("version", 1),
+            space={"space_id": "hypergraph-entity", "geometry": "hypergraph",
+                   "model": "relational", "version": "1", "dim": None})
+        return e
 
     def list_entities(self, tenant="default"):
-        out = []
-        for r in self.conn.execute("SELECT * FROM entities WHERE tenant_id=? ORDER BY name", (tenant,)).fetchall():
-            e = dict(r); e["attributes"] = json.loads(e["attributes"] or "{}"); out.append(e)
-        return out
+        return [self._entity_dict(r) for r in self.conn.execute(
+            "SELECT * FROM entities WHERE tenant_id=? ORDER BY name", (tenant,)).fetchall()]
 
     def create_hyperedge(self, edge: dict, tenant="default", actor="system"):
         members = edge.get("members") or []
@@ -354,6 +834,21 @@ class Store:
             "SELECT entity_id, role, position FROM hyperedge_members WHERE hyperedge_id=? ORDER BY position",
             (e["hyperedge_id"],)).fetchall()
         e["members"] = [dict(m) for m in members]
+        e["metadata_envelope"] = env_mod.build_generic_envelope(
+            "hyperedge", e["hyperedge_id"], tenant_id=e["tenant_id"],
+            domain_id=e.get("domain_id"), epistemic_status=e["epistemic_status"],
+            provenance=e["provenance"], valid_from=e.get("valid_from"),
+            valid_until=e.get("valid_until"), recorded_at=e.get("created_at"),
+            entity_ids=[m["entity_id"] for m in e["members"]],
+            record_type=e["relation_type"],
+            relationships=[{"hyperedge_id": e["hyperedge_id"],
+                            "relation_type": e["relation_type"],
+                            "directed": e["directed"], "causal": e["causal"],
+                            "members": e["members"], "evidence": e["evidence"]}],
+            content=e["relation_type"], created_at=e.get("created_at"),
+            record_version=e.get("version", 1),
+            space={"space_id": "hypergraph-edge", "geometry": "hypergraph",
+                   "model": "relational", "version": "1", "dim": None})
         return e
 
     def list_hyperedges(self, tenant="default"):
@@ -448,13 +943,37 @@ class Store:
         tid = payload.get("tensor_id") or new_id("ten_")
         integrity = tensor_mod.integrity_hash(data)
         with self._lock:
-            exists = self.conn.execute("SELECT version FROM tensors WHERE tensor_id=?", (tid,)).fetchone()
+            exists = self.conn.execute("SELECT version, created_at FROM tensors WHERE tensor_id=?", (tid,)).fetchone()
             version = exists["version"]+1 if exists else 1
-            self.conn.execute("INSERT OR REPLACE INTO tensors VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            created = exists["created_at"] if exists else now_iso()
+            # same canonical envelope; compression appends derivation, never strips
+            env = env_mod.build_generic_envelope(
+                "tensor", tid, tenant_id=tenant, domain_id=payload.get("domain_id"),
+                epistemic_status=payload.get("epistemic_status", "UNKNOWN"),
+                confidence=payload.get("confidence"),
+                provenance=payload.get("provenance") or {},
+                valid_from=payload.get("valid_from"), valid_until=payload.get("valid_until"),
+                recorded_at=created, entity_ids=payload.get("entity_ids") or [],
+                record_type=f"tensor:{representation}",
+                abstraction=payload.get("abstraction", "instance"),
+                memory_layer=payload.get("layer", 3),
+                importance=payload.get("importance", 0.5),
+                acl=payload.get("acl") or {"tenant_id": tenant, "visibility": "tenant"},
+                record_version=version, content=canonical_json(data),
+                created_at=created, updated_at=now_iso(),
+                space={"space_id": f"tensor:{representation}", "geometry": "tensor",
+                       "model": representation, "version": "1",
+                       "dim": int(math.prod(shape)) if shape else 0},
+                derivation_event=({"event": "tensor_compression",
+                                   "representation": representation,
+                                   "compression": compression, "at": now_iso()}
+                                  if representation != "dense" else None))
+            self.conn.execute("INSERT OR REPLACE INTO tensors VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (tid, tenant, payload.get("domain_id"), payload.get("name","tensor"),
                  canonical_json(list(shape)), representation, canonical_json(stored),
                  canonical_json(payload.get("coordinates") or {}), canonical_json(compression),
-                 canonical_json(payload.get("provenance") or {}), integrity, version, now_iso()))
+                 canonical_json(payload.get("provenance") or {}), integrity, version,
+                 created, canonical_json(env)))
             self._audit(tenant, actor, "tensor.store", {"tensor_id": tid, "representation": representation})
             self.conn.commit()
         return self.query_tensor(tid, tenant=tenant)
@@ -478,6 +997,11 @@ class Store:
         if slices: data = tensor_mod.slice_tensor(data, slices)
         t["data"] = data
         t["experimental"] = True
+        # envelope returns intact through quantization/low-rank/slicing
+        meta = t.pop("metadata", None)
+        if meta:
+            t["metadata_envelope"] = json.loads(meta)
+            t["metadata_hash"] = t["metadata_envelope"].get("metadata_hash")
         return t
 
     # ---------------- routing examples / traces / counts ----------------
@@ -499,7 +1023,7 @@ class Store:
         return json.loads(row["trace"])
     def counts(self, tenant="default"):
         out = {}
-        for table in ("domains","records","entities","hyperedges","tensors","audit_log"):
+        for table in ("domains","records","entities","hyperedges","tensors","embeddings","audit_log"):
             out[table] = self.conn.execute(
                 f"SELECT COUNT(*) c FROM {table} WHERE tenant_id=?", (tenant,)).fetchone()["c"]
         return out

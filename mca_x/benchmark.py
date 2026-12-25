@@ -103,7 +103,7 @@ def run_benchmark(repeats: int = 5) -> dict:
             retrieval.search(store, query, top_k=5, gated=True, **kwargs)
             lat.append((time.perf_counter()-t0)*1000)
         ablations[name] = {"latency_ms_p50": round(_percentile(lat, 50), 3)}
-    return {"v2": run_benchmark_v2(),
+    return {"v3": run_benchmark_v3(), "v2": run_benchmark_v2(),
             "dataset": {"seed": seed, "queries": len(QUERIES), "repeats": repeats,
                         "note": "Small synthetic seeded dataset; mechanics validation, not a real-world quality claim. Same queries/budget for both systems."},
             "systems": systems, "structural": structural, "ablations": ablations}
@@ -120,6 +120,17 @@ def main():
               f"p50={agg['latency_ms']['p50']}ms p95={agg['latency_ms']['p95']}ms")
     print("\nstructural:", json.dumps(result["structural"], indent=2))
     print("ablations:", json.dumps(result["ablations"], indent=2))
+    v3 = result["v3"]
+    print(f"\nBenchmark v3 ({v3['dataset']['records']} records, {v3['dataset']['queries']} queries, "
+          f"top_k=5, context cap {v3['dataset']['context_token_cap']} tokens, identical for all systems)")
+    print(f"{'system':38} {'P@5':>6} {'R@5':>6} {'MRR':>6} {'multi-hop':>9} "
+          f"{'cite-cov':>8} {'unsup':>6} {'ctx-tok':>8} {'meta-complete':>13} {'stale-hit':>9} {'p50ms':>7}")
+    for name, a in v3["systems"].items():
+        print(f"{name:38} {a['precision_at_k']:6.3f} {a['recall_at_k']:6.3f} {a['mrr']:6.3f} "
+              f"{a['multi_hop_accuracy']:9.3f} {a['provenance_citation_coverage']:8.3f} "
+              f"{a['unsupported_conclusion_rate']:6.3f} {a['mean_context_tokens']:8.1f} "
+              f"{a['metadata_completeness']:13.3f} {a['stale_hit_rate']:9.3f} "
+              f"{a['latency_ms']['p50']:7.2f}")
     v2 = result["v2"]
     print(f"\nBenchmark v2 ({v2['dataset']['records']} records, {v2['dataset']['queries']} queries, "
           f"top_k=5, context cap {v2['dataset']['context_token_cap']} tokens, identical for all systems)")
@@ -342,6 +353,143 @@ def run_benchmark_v2(repeats: int = 1) -> dict:
                                 "systems; baseline sees the same content text with "
                                 "no metadata. Demonstrates mechanism effects, not "
                                 "real-world retrieval quality."},
+            "systems": systems}
+
+
+
+
+# ================= benchmark v3: plain dense-vector vs metadata-carrying ====
+# Same v2 corpus/queries/top_k/token cap. Comparator: plain dense-vector
+# RAG — the SAME hashing embeddings as bare vectors, cosine top-5,
+# full-chunk context, unguarded answer, no metadata carried or consulted.
+# MCA-X: metadata-carrying vector retrieval inside the full pipeline
+# (envelope filters/rerank/citations, hypergraph expansion, compact
+# context, unsupported-conclusion guard). Extra metrics: metadata
+# completeness (% hits carrying epistemic+temporal+provenance envelope)
+# and stale-hit rate (% hits that are expired or contradicted at the
+# reference date, judged from ground-truth record state for both systems).
+# Synthetic mechanism test — see docs/BENCHMARKS.md caveats; real-corpus
+# evaluation is mca_x/evaluate.py.
+from . import embeddings as _emb
+from . import envelope as _env
+
+def _is_stale_hit(record, reference=REFERENCE_DATE):
+    vu = record.get("valid_until")
+    return (record["epistemic_status"] == "CONTRADICTED"
+            or bool(vu and str(reference) > str(vu)))
+
+def run_benchmark_v3(repeats: int = 1) -> dict:
+    store = Store(":memory:")
+    queries = build_benchmark_corpus(store)
+    n_records = store.counts("bench")["records"]
+    records = {r["record_id"]: r for r in
+               store.list_records("bench", include_archived=True)}
+    bare_vectors = {row["record_id"]: row["vector"] for row in
+                    store.embedding_rows("bench", "euclidean-hash-v1",
+                                         include_archived=True)}
+    systems = {}
+
+    # --- plain dense-vector RAG (bare vectors, no metadata) ---
+    per_query, latencies, tokens, unsupported, citations = [], [], [], [], []
+    meta_complete, stale_hits, total_hits = 0, 0, 0
+    multihop_hits = multihop_total = 0
+    for q in queries:
+        ids = []
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            qvec = _emb.embed(q["query"], "euclidean-hash-v1")["vector"]
+            scored = sorted((( _emb.cosine(qvec, vec), rid)
+                             for rid, vec in bare_vectors.items()), reverse=True)
+            ids = [rid for _score, rid in scored[:5]]
+            latencies.append((time.perf_counter() - t0) * 1000)
+        per_query.append(_id_metrics(ids, q["relevant"]))
+        context = "\n\n".join(records[rid]["content"] for rid in ids)
+        tokens.append(retrieval.estimate_tokens(context))
+        results = [{"record": records[rid]} for rid in ids]
+        ans = _orch.compose_answer(q["query"], results, guarded=False,
+                                   reference_date=REFERENCE_DATE)
+        unsupported.append(ans["unsupported_rate"])
+        citations.append(ans["citation_coverage"])
+        for rid in ids:
+            total_hits += 1
+            # bare-vector hits carry no envelope at all
+            if _is_stale_hit(records[rid]):
+                stale_hits += 1
+        if q["type"] == "multi_hop":
+            multihop_total += 1
+            if q["answer_id"] in ids[:5]:
+                multihop_hits += 1
+    agg = {m: round(statistics.mean(x[m] for x in per_query), 4)
+           for m in ("precision_at_k", "recall_at_k", "mrr", "ndcg_at_k")}
+    agg.update({
+        "evidence_coverage": round(statistics.mean(
+            1.0 if x["recall_at_k"] > 0 else 0.0 for x in per_query), 4),
+        "multi_hop_accuracy": round(multihop_hits / max(1, multihop_total), 4),
+        "provenance_citation_coverage": round(statistics.mean(citations), 4),
+        "unsupported_conclusion_rate": round(statistics.mean(unsupported), 4),
+        "mean_context_tokens": round(statistics.mean(tokens), 1),
+        "metadata_completeness": 0.0,
+        "stale_hit_rate": round(stale_hits / max(1, total_hits), 4),
+        "latency_ms": {"p50": round(_percentile(latencies, 50), 3),
+                       "p95": round(_percentile(latencies, 95), 3)}})
+    systems["plain_dense_vector_rag"] = agg
+
+    # --- MCA-X metadata-carrying retrieval (full pipeline) ---
+    per_query, latencies, tokens, unsupported, citations = [], [], [], [], []
+    meta_complete = stale_hits = total_hits = 0
+    multihop_hits = multihop_total = 0
+    for q in queries:
+        best = None
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            best = retrieval.search(store, q["query"], tenant="bench", top_k=5,
+                                    max_context_tokens=CONTEXT_CAP,
+                                    reference_date=REFERENCE_DATE,
+                                    **_SYSTEMS_V2["mca_x"])
+            latencies.append((time.perf_counter() - t0) * 1000)
+        ids = [r["record"]["record_id"] for r in best["results"]]
+        per_query.append(_id_metrics(ids, q["relevant"]))
+        tokens.append(best["context_tokens_estimate"])
+        ans = _orch.compose_answer(q["query"], best["results"], guarded=True,
+                                   contradictions=best["contradictions"],
+                                   reference_date=REFERENCE_DATE)
+        unsupported.append(ans["unsupported_rate"])
+        citations.append(ans["citation_coverage"])
+        for r in best["results"]:
+            total_hits += 1
+            if _env.is_complete(r.get("metadata_envelope")):
+                meta_complete += 1
+            if _is_stale_hit(r["record"]):
+                stale_hits += 1
+        if q["type"] == "multi_hop":
+            multihop_total += 1
+            if q["answer_id"] in ids[:5]:
+                multihop_hits += 1
+    agg = {m: round(statistics.mean(x[m] for x in per_query), 4)
+           for m in ("precision_at_k", "recall_at_k", "mrr", "ndcg_at_k")}
+    agg.update({
+        "evidence_coverage": round(statistics.mean(
+            1.0 if x["recall_at_k"] > 0 else 0.0 for x in per_query), 4),
+        "multi_hop_accuracy": round(multihop_hits / max(1, multihop_total), 4),
+        "provenance_citation_coverage": round(statistics.mean(citations), 4),
+        "unsupported_conclusion_rate": round(statistics.mean(unsupported), 4),
+        "mean_context_tokens": round(statistics.mean(tokens), 1),
+        "metadata_completeness": round(meta_complete / max(1, total_hits), 4),
+        "stale_hit_rate": round(stale_hits / max(1, total_hits), 4),
+        "latency_ms": {"p50": round(_percentile(latencies, 50), 3),
+                       "p95": round(_percentile(latencies, 95), 3)}})
+    systems["mca_x_metadata_vectors"] = agg
+
+    return {"dataset": {"records": n_records, "queries": len(queries),
+                        "top_k": 5, "context_token_cap": CONTEXT_CAP,
+                        "reference_date": REFERENCE_DATE, "repeats": repeats,
+                        "note": "Same synthetic v2 corpus/queries/budget. Plain "
+                                "dense baseline uses the identical hashing "
+                                "embeddings as bare vectors (cosine top-5, "
+                                "full chunks, unguarded, no metadata). "
+                                "Mechanism demonstration, not a real-world "
+                                "quality claim; see mca_x/evaluate.py for "
+                                "operator-corpus evaluation."},
             "systems": systems}
 
 

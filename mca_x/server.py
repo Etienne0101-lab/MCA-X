@@ -1,33 +1,41 @@
-"""API gateway: stdlib http.server REST API.
+"""API gateway: stdlib http.server REST API (production-hardened v0.3.0).
 
-Auth: API keys via env MCA_X_API_KEYS="key:role:tenant,key2:reader:tenant2"
-(only SHA-256 hashes retained in memory). Roles: reader < writer < admin.
-Auth is disabled ONLY via explicit MCA_X_AUTH_DISABLED=1 (local dev/tests),
-which grants admin on tenant 'default' and is reported by /health.
-Rate limiting, tenant isolation, request tracing, audit log, metrics.
-TLS terminates at the reverse proxy in the compose profile.
+Auth REQUIRED by default (fail-closed): API keys via env
+MCA_X_API_KEYS="key:role:tenant,..." (only SHA-256 hashes retained).
+Roles: reader < writer < admin. Auth is disabled ONLY via explicit
+MCA_X_DEV_MODE=1 (local dev), loudly logged and reported by /health+/ready.
+Startup env validation, structured JSON logging, request size/time limits,
+CORS allowlist, security headers, graceful shutdown, /health (liveness)
+vs /ready (DB + embedding provider), JSON + Prometheus metrics, SSE
+streaming inference. TLS terminates at Caddy in the compose profile.
 """
 from __future__ import annotations
 import hashlib, json, os, re, threading, time
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
-from . import __version__, embeddings as emb, hardware, inference, orchestrator, retrieval
+from . import __version__, embeddings as emb, hardware, inference, ingest as ingest_mod, orchestrator, retrieval
+from .config import ConfigError, Settings, setup_logging
 from .store import Store, seed_demo
 from .util import AuthError, ForbiddenError, MCAError, RateLimitError, ValidationError, new_id
 
 ROLE_RANK = {"reader": 1, "writer": 2, "admin": 3}
 
 class Gateway:
-    def __init__(self, store: Store):
+    def __init__(self, store, settings: Settings | None = None):
         self.store = store
-        self.auth_disabled = os.environ.get("MCA_X_AUTH_DISABLED", "").lower() in ("1","true","yes")
-        self.keys = {}  # sha256(key) -> (role, tenant)
-        for entry in os.environ.get("MCA_X_API_KEYS", "").split(","):
-            parts = entry.strip().split(":")
-            if len(parts) == 3 and parts[0]:
-                self.keys[hashlib.sha256(parts[0].encode()).hexdigest()] = (parts[1], parts[2])
-        self.rate_limit = int(os.environ.get("MCA_X_RATE_LIMIT_PER_MIN", "240"))
+        self.settings = settings or Settings.from_env()
+        self.logger = setup_logging(self.settings.log_level)
+        self.dev_mode = self.settings.dev_mode
+        self.auth_disabled = self.dev_mode  # backwards-compatible name
+        self.keys = {hashlib.sha256(k.encode()).hexdigest(): v
+                     for k, v in self.settings.api_keys.items()}
+        self.rate_limit = self.settings.rate_limit_per_min
+        for warning in self.settings.validate_startup():
+            self.logger.warning(warning)
+        provider = emb.provider_status()
+        if not provider["production_semantic"]:
+            self.logger.warning(provider["warning"])
         self._hits = defaultdict(deque)
         self.metrics = {"requests": 0, "errors": 0, "by_route": defaultdict(int),
                         "latency_ms_total": 0.0}
@@ -60,7 +68,8 @@ class Gateway:
         started = time.time()
         route = f"{method} {re.sub(r'/[0-9a-f-]{8,}', '/{id}', path)}"
         try:
-            public = path in ("/api/v1/health", "/api/v1/openapi.json", "/")
+            public = path in ("/api/v1/health", "/api/v1/ready",
+                              "/api/v1/openapi.json", "/")
             role, tenant = ("reader", "default") if public else self.authenticate(headers)
             self.rate_check(tenant + ":" + role + ":" + (headers.get("X-Forwarded-For","local")))
             status, payload = self._dispatch(method, path, query, body or {}, role, tenant, trace_id)
@@ -74,16 +83,55 @@ class Gateway:
                 self.metrics["by_route"][route] += 1
                 self.metrics["latency_ms_total"] += (time.time()-started)*1000
 
+    def prometheus_metrics(self, tenant="default") -> str:
+        m = self.metrics
+        lines = [
+            "# HELP mca_x_requests_total HTTP requests handled",
+            "# TYPE mca_x_requests_total counter",
+            f"mca_x_requests_total {m['requests']}",
+            "# HELP mca_x_errors_total HTTP requests that raised an MCA-X error",
+            "# TYPE mca_x_errors_total counter",
+            f"mca_x_errors_total {m['errors']}",
+            "# HELP mca_x_request_latency_ms_total Cumulative handler latency",
+            "# TYPE mca_x_request_latency_ms_total counter",
+            f"mca_x_request_latency_ms_total {m['latency_ms_total']:.3f}",
+        ]
+        for route, count in sorted(m["by_route"].items()):
+            method, _, rpath = route.partition(" ")
+            lines.append(f'mca_x_requests_by_route_total{{method="{method}",route="{rpath}"}} {count}')
+        try:
+            for table, count in self.store.counts(tenant).items():
+                lines.append(f'mca_x_records{{table="{table}",tenant="{tenant}"}} {count}')
+        except Exception:
+            pass
+        provider = emb.provider_status()
+        lines.append(f'mca_x_embedding_production_semantic {1 if provider["production_semantic"] else 0}')
+        lines.append(f'mca_x_dev_mode {1 if self.dev_mode else 0}')
+        return "\n".join(lines) + "\n"
+
     def _dispatch(self, method, path, query, body, role, tenant, trace_id):
         s = self.store
         def need(r): self.authorize(role, r)
         if method == "GET" and path in ("/", "/api/v1/health"):
+            # liveness only: process is up. Readiness is /ready.
             return 200, {"status": "ok", "service": "mca-x", "version": __version__,
-                         "auth_disabled": self.auth_disabled,
-                         "hardware": hardware.detect(),
-                         "counts": s.counts(tenant) if not self.auth_disabled or True else {}}
+                         "dev_mode": self.dev_mode, "auth_disabled": self.auth_disabled,
+                         "hardware": hardware.detect(), "counts": s.counts(tenant)}
+        if method == "GET" and path == "/api/v1/ready":
+            db_ok = s.ping()
+            provider = emb.provider_status()
+            ready = db_ok
+            return (200 if ready else 503), {
+                "status": "ready" if ready else "not_ready",
+                "checks": {"database": "ok" if db_ok else "unreachable",
+                           "backend": getattr(s, "backend_name", "sqlite"),
+                           "embedding_provider": provider,
+                           "dev_mode": self.dev_mode,
+                           "auth_required": not self.dev_mode}}
         if method == "GET" and path == "/api/v1/openapi.json":
             return 200, openapi_document()
+        if method == "GET" and path == "/api/v1/metrics/prometheus":
+            need("reader"); return 200, self.prometheus_metrics(tenant)
         if method == "GET" and path == "/api/v1/metrics":
             need("reader")
             m = self.metrics
@@ -147,6 +195,43 @@ class Gateway:
             need("reader")
             space = body.get("space_id") or emb.route_embedding(body.get("task","") or body.get("text",""))
             return 200, emb.embed(body.get("text",""), space)
+        if method == "POST" and path == "/api/v1/embeddings/search":
+            need("reader")
+            return 200, retrieval.vector_search(
+                s, query=body.get("query"), vector=body.get("vector"), tenant=tenant,
+                space_id=body.get("space_id") or "euclidean-hash-v1",
+                top_k=int(body.get("top_k", 8)),
+                domain_ids=body.get("domain_ids") or ([body["domain_id"]] if body.get("domain_id") else None),
+                epistemic_statuses=body.get("epistemic_statuses"),
+                as_of=body.get("as_of"), source_id=body.get("source_id"),
+                include_contradicted=bool(body.get("include_contradicted")),
+                include_archived=bool(body.get("include_archived")),
+                include_hypothetical=bool(body.get("include_hypothetical", True)))
+        if method == "POST" and path == "/api/v1/ingest":
+            need("writer")
+            domain_id = body.get("domain_id", "general_knowledge")
+            status = body.get("epistemic_status", "OBSERVED")
+            if body.get("url"):
+                return 201, ingest_mod.ingest_url(s, body["url"], domain_id, status,
+                                                  tenant, actor=role)
+            if body.get("text") is not None:
+                return 201, ingest_mod.ingest_text(
+                    s, body["text"], source_uri=body.get("source_uri", "api://text"),
+                    source_type=body.get("source_type", "api_text"),
+                    domain_id=domain_id, epistemic_status=status, tenant=tenant,
+                    title=body.get("title", ""), actor=role)
+            if body.get("path"):
+                need("admin")  # server-side filesystem access is admin-only
+                return 201, ingest_mod.ingest_path(s, body["path"], domain_id, status,
+                                                   tenant, actor=role)
+            raise ValidationError("ingest requires one of: url, text, path (admin)")
+        m = re.fullmatch(r"/api/v1/memory/records/([^/]+)/(archive|epistemic)", path)
+        if method == "POST" and m:
+            need("writer")
+            if m.group(2) == "archive":
+                return 200, s.archive_record(m.group(1), tenant, actor=role)
+            return 200, s.set_epistemic_status(m.group(1), body.get("epistemic_status", ""),
+                                               tenant, actor=role)
         if method == "POST" and path == "/api/v1/tensors/store":
             need("writer")
             if os.environ.get("MCA_X_EXPERIMENTAL_TENSORS", "1").lower() in ("0","false","no"):
@@ -181,10 +266,14 @@ def openapi_document() -> dict:
         ("/api/v1/memory/export",["get"]),
         ("/api/v1/hypergraph/entities",["post"]),("/api/v1/hypergraph/hyperedges",["post"]),
         ("/api/v1/hypergraph/traverse",["post"]),("/api/v1/hypergraph/causal-path",["post"]),
-        ("/api/v1/embeddings/generate",["post"]),
+        ("/api/v1/embeddings/generate",["post"]),("/api/v1/embeddings/search",["post"]),
+        ("/api/v1/ingest",["post"]),
+        ("/api/v1/memory/records/{record_id}/archive",["post"]),
+        ("/api/v1/memory/records/{record_id}/epistemic",["post"]),
         ("/api/v1/tensors/store",["post"]),("/api/v1/tensors/query",["post"]),
         ("/api/v1/inference/generate",["post"]),("/api/v1/intersection",["post"]),
-        ("/api/v1/models",["get"]),("/api/v1/health",["get"]),("/api/v1/metrics",["get"]),
+        ("/api/v1/models",["get"]),("/api/v1/health",["get"]),("/api/v1/ready",["get"]),
+        ("/api/v1/metrics",["get"]),("/api/v1/metrics/prometheus",["get"]),
         ("/api/v1/traces/{trace_id}",["get"]),("/api/v1/audit",["get"]),
     ]:
         paths[p] = {m: {"summary": f"{m.upper()} {p}", "responses": {"200": {"description": "OK"}},
@@ -195,53 +284,149 @@ def openapi_document() -> dict:
             "paths": paths,
             "components": {"securitySchemes": {"apiKey": {"type": "apiKey", "in": "header", "name": "X-API-Key"}}}}
 
-def make_server(host="127.0.0.1", port=8765, db_path="mca_x.db", seed=False):
-    store = Store(db_path)
+def make_server(host="127.0.0.1", port=8765, db_path="mca_x.db", seed=False,
+                store=None, settings: Settings | None = None):
+    settings = settings or Settings.from_env()
+    settings.validate_startup()  # fail closed before binding a socket
+    if store is None:
+        if settings.database_url:
+            from .pgstore import PgStore
+            store = PgStore(settings.database_url)
+        else:
+            store = Store(db_path)
     if seed and store.counts()["records"] == 0:
         seed_demo(store)
     elif store.counts()["domains"] == 0:
         store.seed_domains()
-    gateway = Gateway(store)
+    gateway = Gateway(store, settings)
+    logger = gateway.logger
+    if settings.dev_mode:
+        logger.warning("MCA_X_DEV_MODE=1: AUTHENTICATION DISABLED (dev only)")
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = settings.request_timeout_secs
         def log_message(self, *a): pass
+        def _cors_origin(self):
+            origin = self.headers.get("Origin", "")
+            return origin if origin and origin in settings.cors_origins else None
+        def _security_headers(self, trace=""):
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'none'")
+            origin = self._cors_origin()
+            if origin:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+            if trace: self.send_header("X-Trace-Id", trace)
+        def do_OPTIONS(self):
+            origin = self._cors_origin()
+            if not origin:
+                return self._send(403, {"error": "origin not in MCA_X_CORS_ORIGINS allowlist"})
+            self.send_response(204)
+            self._security_headers()
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key, Authorization, X-Tenant-Id")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         def _handle(self, method):
+            started = time.time()
             parsed = urlparse(self.path)
+            trace = new_id("req_")
             length = int(self.headers.get("Content-Length") or 0)
+            if length > settings.max_body_bytes:
+                return self._send(413, {"error": f"request body exceeds MCA_X_MAX_BODY_BYTES "
+                                                 f"({settings.max_body_bytes})", "trace_id": trace}, trace)
             raw = self.rfile.read(length) if length else b""
             body = {}
             if raw:
                 try: body = json.loads(raw.decode())
                 except Exception:
-                    return self._send(400, {"error": "invalid JSON body"})
-            trace = new_id("req_")
+                    return self._send(400, {"error": "invalid JSON body", "trace_id": trace}, trace)
+            status = 500
             try:
+                if method == "POST" and parsed.path == "/api/v1/inference/generate" \
+                        and body.get("stream"):
+                    status = self._stream_inference(body, trace)
+                    return
                 status, payload = gateway.handle(method, parsed.path,
                     parse_qs(parsed.query), body, self.headers)
+                if isinstance(payload, str):  # Prometheus text
+                    return self._send_text(status, payload, trace)
                 if isinstance(payload, dict): payload.setdefault("trace_id", trace)
                 self._send(status, payload, trace)
             except MCAError as e:
+                status = e.status
                 self._send(e.status, {"error": str(e), "trace_id": trace}, trace)
             except Exception as e:
+                logger.exception("unhandled error", extra={"trace_id": trace})
                 self._send(500, {"error": f"{type(e).__name__}: {e}", "trace_id": trace}, trace)
+            finally:
+                logger.info("request", extra={
+                    "method": method, "path": parsed.path, "status": status,
+                    "latency_ms": round((time.time() - started) * 1000, 2),
+                    "trace_id": trace})
+        def _stream_inference(self, body, trace):
+            role, tenant = gateway.authenticate(self.headers)
+            gateway.authorize(role, "reader")
+            gateway.rate_check(tenant + ":" + role + ":stream")
+            messages = body.get("messages") or [{"role": "user", "content": body.get("prompt", "")}]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self._security_headers(trace)
+            self.end_headers()
+            try:
+                for event in inference.generate_stream(
+                        messages, model_id=body.get("model_id"),
+                        context=body.get("context", "")):
+                    self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return 200
         def _send(self, status, payload, trace=""):
             data = json.dumps(payload, default=str).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
-            if trace: self.send_header("X-Trace-Id", trace)
+            self._security_headers(trace)
+            self.end_headers(); self.wfile.write(data)
+        def _send_text(self, status, text, trace=""):
+            data = text.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self._security_headers(trace)
             self.end_headers(); self.wfile.write(data)
         def do_GET(self): self._handle("GET")
         def do_POST(self): self._handle("POST")
         def do_DELETE(self): self._handle("DELETE")
     server = ThreadingHTTPServer((host, port), Handler)
-    server.gateway = gateway; server.store = store
+    server.daemon_threads = True
+    server.gateway = gateway; server.store = store; server.settings = settings
     return server
 
 def serve(host="127.0.0.1", port=8765, db_path="mca_x.db", seed=False):
-    server = make_server(host, port, db_path, seed)
-    print(f"MCA-X listening on http://{host}:{server.server_address[1]} "
-          f"(auth_disabled={server.gateway.auth_disabled})")
-    try: server.serve_forever()
-    except KeyboardInterrupt: pass
+    import signal, threading
+    settings = Settings.from_env()
+    try:
+        settings.validate_startup()
+    except ConfigError as e:
+        setup_logging().error(f"startup refused: {e}")
+        raise SystemExit(2)
+    server = make_server(host, port, db_path, seed, settings=settings)
+    logger = server.gateway.logger
+    logger.info(f"MCA-X listening on http://{host}:{server.server_address[1]} "
+                f"(dev_mode={settings.dev_mode}, backend="
+                f"{'postgres' if settings.database_url else 'sqlite'})")
+    def _shutdown(signum, frame):
+        logger.info(f"signal {signum}: graceful shutdown")
+        threading.Thread(target=server.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()

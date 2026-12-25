@@ -6,15 +6,23 @@ model-independent cognitive substrate: the LLM does generative language
 reasoning; MCA-X supplies persistent, typed, structured, evidence-aware,
 cross-domain memory and reasoning orchestration.
 
-**Release v0.2.0.** Benchmark v2 (280 records, 40 queries, identical
-corpus/queries/top-k/context cap vs conventional flattened-chunk RAG):
-precision@5 **0.400 vs 0.200**, recall 1.000 vs 0.500, multi-hop
-accuracy **1.000 vs 0.000**, citation coverage **1.000 vs 0.000**,
-unsupported-conclusion rate **0.000 vs 0.667**, mean context tokens
-**165 vs 217** — synthetic controlled-distractor corpus, mechanism
-demonstration, not a real-world quality claim; see
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md) for methodology, ablations,
-and caveats. Zero-dependency Python 3.11+ (stdlib + SQLite)
+**Release v0.3.0 — metadata-carrying vectors + real-world deployable.**
+Every vector/representation now carries its full epistemic, temporal and
+provenance metadata envelope end-to-end (dedicated vector store,
+lifecycle-synced, integrity-hashed, metadata-filtered search — no
+join-back), and the system ships as a deployable service: fail-closed
+auth, real ingestion (files/directories/URLs), real embedding + LLM
+provider adapters, streaming, Postgres+pgvector backend, one-command
+Docker deployment with automatic TLS ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)).
+
+Measured on a **real corpus** (BEIR SciFact, 5,183 documents, 300 test
+queries, identical corpus/queries/top-k/context cap, hashing embeddings
+for both systems): MCA-X precision@5 **0.133 vs 0.020** plain dense-vector
+RAG, recall **0.612 vs 0.096**, MRR **0.526 vs 0.073**, citation coverage
+**1.000 vs 0.000**, metadata completeness **1.000 vs 0.000**, mean context
+tokens **278 vs 1,868**; plain dense is faster per query (p50 ~85 ms vs
+~105 ms). Synthetic benchmarks (v2/v3) are mechanism/regression tests,
+labelled as such — see [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Zero-dependency Python 3.11+ (stdlib + SQLite)
 core — every subsystem runs and is tested anywhere, CPU-only, air-gapped,
 or Android-edge-adjacent, with no install step. PostgreSQL/pgvector,
 Qdrant, TileDB, llama.cpp, Mamba, Outlines and friends are evaluated in
@@ -32,10 +40,10 @@ dependencies.
 
 ```bash
 cd mca-x
-python3 -m unittest discover -s tests        # 90 tests, no install needed
+python3 -m unittest discover -s tests        # 127 tests (3 Postgres, CI-gated), no install needed
 python3 -m mca_x.benchmark                   # baseline vs MCA-X, measured
 python3 -m mca_x seed                        # seed demo dataset -> mca_x.db
-MCA_X_AUTH_DISABLED=1 python3 -m mca_x serve --seed   # http://127.0.0.1:8765
+MCA_X_DEV_MODE=1 python3 -m mca_x serve --seed   # local dev only: auth disabled, loudly logged
 curl -s localhost:8765/api/v1/health
 curl -s -X POST localhost:8765/api/v1/reasoning/query \
   -H 'Content-Type: application/json' \
@@ -43,8 +51,10 @@ curl -s -X POST localhost:8765/api/v1/reasoning/query \
 python3 -m mca_x query "Why does sunlight increase photosynthesis rate?"
 ```
 
-Production auth: set `MCA_X_API_KEYS="key:role:tenant,..."` (roles
-`reader|writer|admin`) instead of `MCA_X_AUTH_DISABLED`. Inference keys are
+Production auth is **fail-closed**: set
+`MCA_X_API_KEYS="key:role:tenant,..."` (roles `reader|writer|admin`,
+generate with `python3 -m mca_x create-key`) or the server refuses to
+start; `MCA_X_DEV_MODE=1` is the explicit local-dev override. Inference keys are
 env-only: `NVIDIA_API_KEY` (default model NVIDIA Nemotron 3.5 Lightning),
 `MINIMAX_API_KEY` (MiniMax M3.1 Flash fallback), `LLAMACPP_BASE_URL`, or any
 OpenAI-compatible `MCA_X_LLM_BASE_URL`. **No Gemma models anywhere** —
@@ -52,9 +62,11 @@ hard-excluded at the inference router (tested). With no provider configured,
 answers come from an honestly labelled local extractive fallback, never
 presented as an LLM.
 
-Docker: `docker compose up --build` (CPU profile). Optional:
-`docker compose --profile postgres up` (PostgreSQL + pgvector),
-`--profile gpu` (inference-server stub — bring your own image).
+Deploy (app + PostgreSQL/pgvector + Caddy automatic TLS):
+`cp .env.example .env` → fill in → `./scripts/deploy.sh`.
+Single-node SQLite profile and full runbook: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+Ingest real data: `python3 -m mca_x ingest ./docs` or a URL.
+Evaluate on a real corpus: `python3 -m mca_x evaluate --corpus … --queries … --qrels …`.
 
 ## Architecture
 
@@ -111,25 +123,29 @@ never a tool instruction.
 | `POST /api/v1/memory/records` · `GET,DELETE /memory/records/{id}` · `POST /memory/search` | typed memory |
 | `POST /api/v1/memory/consolidate` · `GET /memory/export` | retention / export |
 | `POST /api/v1/hypergraph/entities` · `/hyperedges` · `/traverse` · `/causal-path` | hypergraph |
-| `POST /api/v1/embeddings/generate` | Euclidean / Poincaré embeddings |
+| `POST /api/v1/embeddings/generate` · `/embeddings/search` | embeddings; metadata-filtered vector search (score + envelope + citation) |
+| `POST /api/v1/ingest` | ingest text/URL (path: admin) with provenance |
+| `POST /api/v1/memory/records/{id}/archive` · `/epistemic` | lifecycle transitions, envelope-synced |
 | `POST /api/v1/tensors/store` · `/tensors/query` | experimental tensor memory |
 | `POST /api/v1/inference/generate` · `GET /api/v1/models` | inference gateway |
 | `POST /api/v1/intersection` | cross-domain intersection schema |
-| `GET /api/v1/health` · `/metrics` · `/traces/{id}` · `/audit` | observability |
+| `GET /api/v1/health` · `/ready` · `/metrics` · `/metrics/prometheus` · `/traces/{id}` · `/audit` | observability |
 
-CLI: `python3 -m mca_x {init,seed,serve,query,ingest,benchmark,backup,restore,export,hardware}`
+CLI: `python3 -m mca_x {init,seed,serve,query,ingest,benchmark,evaluate,migrate,create-key,backup,restore,export,hardware}`
 
 ## Docs
 
 [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) ·
 [Verification & honest limits](docs/VERIFICATION.md) ·
 [Security](docs/SECURITY.md) · [Operations](docs/OPERATIONS.md) ·
+[Deployment runbook](docs/DEPLOYMENT.md) ·
 [Milestones M0–M12](docs/MILESTONES.md) ·
 [Dependency audit](docs/DEPENDENCY_AUDIT.md) ·
 [Android edge](docs/ANDROID_EDGE.md) · [ADRs](docs/ADR.md) ·
 [Changelog](CHANGELOG.md)
 
-CI: copy `ci/mca-x-ci.yml` to `.github/workflows/mca-x-ci.yml` in the repo.
+CI: copy `ci/mca-x-ci.yml` to `.github/workflows/mca-x-ci.yml` in the repo
+(test + Docker smoke + Postgres/pgvector integration jobs).
 
 MIT license. Legal-domain records are information with provenance, not
 legal advice.

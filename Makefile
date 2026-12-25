@@ -6,6 +6,6 @@ benchmark:
 seed:
 	python3 -m mca_x seed
 serve:
-	MCA_X_AUTH_DISABLED=1 python3 -m mca_x serve --seed
+	MCA_X_DEV_MODE=1 python3 -m mca_x serve --seed
 docker:
 	docker compose up --build

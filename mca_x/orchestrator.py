@@ -164,7 +164,9 @@ def query(store, question: str, tenant="default", model_id=None, top_k=8,
         "is_llm": gen["is_llm"], "plan": plan_obj, "trace_id": result["trace_id"],
         "evidence": [{"record_id": r["record"]["record_id"], "domain_id": r["record"]["domain_id"],
                       "epistemic_status": r["record"]["epistemic_status"], "score": r["score"],
-                      "provenance": r["provenance"], "explanation": r["explanation"]}
+                      "provenance": r["provenance"], "explanation": r["explanation"],
+                      "citation": r.get("citation"),
+                      "metadata_envelope": r.get("metadata_envelope")}
                      for r in result["results"]],
         "evidence_context": result["context"],
         "context_tokens_estimate": result["context_tokens_estimate"],
