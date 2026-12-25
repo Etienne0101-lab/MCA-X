@@ -59,12 +59,15 @@ class Store:
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
+        self._cache = {}  # read caches, invalidated on every write
         with self._lock:
             self.conn.executescript(SCHEMA)
             self.conn.commit()
 
     def close(self): self.conn.close()
+    def _invalidate(self): self._cache.clear()
     def _audit(self, tenant, actor, action, detail, trace_id=""):
+        self._invalidate()
         self.conn.execute("INSERT INTO audit_log(ts,tenant_id,actor,action,detail,trace_id) VALUES(?,?,?,?,?,?)",
                           (now_iso(), tenant, actor, action, canonical_json(detail)[:2000], trace_id))
     def audit_log(self, tenant="default", limit=100):
@@ -91,6 +94,7 @@ class Store:
         with self._lock:
             self.conn.execute("INSERT OR REPLACE INTO domains VALUES(?,?,?,?,?)",
                 (d["domain_id"], str(d["schema_version"]), tenant, canonical_json(d), now_iso()))
+            self._invalidate()
             if not _seed: self._audit(tenant, actor, "domain.upsert", {"domain_id": d["domain_id"]})
             self.conn.commit()
         return d
@@ -189,20 +193,28 @@ class Store:
         return [dict(r) for r in rows]
 
     def list_records(self, tenant="default", domain_ids=None, include_archived=False, limit=10000):
+        key = ("records", tenant, tuple(domain_ids) if domain_ids else None, include_archived, limit)
+        if key in self._cache: return [dict(r) for r in self._cache[key]]
         q = "SELECT * FROM records WHERE tenant_id=?"
         args = [tenant]
         if not include_archived: q += " AND archived=0"
         if domain_ids:
             q += f" AND domain_id IN ({','.join('?'*len(domain_ids))})"; args += list(domain_ids)
         q += " ORDER BY created_at LIMIT ?"; args.append(limit)
-        return [self._row_to_record(r) for r in self.conn.execute(q, args).fetchall()]
+        out = [self._row_to_record(r) for r in self.conn.execute(q, args).fetchall()]
+        self._cache[key] = out
+        return [dict(r) for r in out]
 
     def _embeddings_for(self, tenant, domain_ids=None):
+        key = ("emb", tenant, tuple(domain_ids) if domain_ids else None)
+        if key in self._cache: return self._cache[key]
         q = "SELECT record_id, embedding FROM records WHERE tenant_id=? AND archived=0"
         args = [tenant]
         if domain_ids:
             q += f" AND domain_id IN ({','.join('?'*len(domain_ids))})"; args += list(domain_ids)
-        return {r["record_id"]: json.loads(r["embedding"]) for r in self.conn.execute(q, args).fetchall()}
+        out = {r["record_id"]: json.loads(r["embedding"]) for r in self.conn.execute(q, args).fetchall()}
+        self._cache[key] = out
+        return out
 
     def delete_record(self, record_id, tenant="default", actor="system"):
         self.get_record(record_id, tenant)
@@ -224,6 +236,8 @@ class Store:
     def detect_contradictions(self, tenant="default"):
         """Same domain+subject attribute with conflicting values, or a record
         explicitly negating another via attributes.contradicts."""
+        if ("contradictions", tenant) in self._cache:
+            return list(self._cache[("contradictions", tenant)])
         records = self.list_records(tenant)
         contradictions = []
         by_key = {}
@@ -240,7 +254,8 @@ class Store:
                         "reason": f"conflicting values for {subject}.{predicate}: {by_key[key][1]!r} vs {a['value']!r}"})
                 else:
                     by_key[key] = (r["record_id"], a["value"])
-        return contradictions
+        self._cache[("contradictions", tenant)] = contradictions
+        return list(contradictions)
 
     def consolidate(self, tenant="default", decay_half_life_days=365.0, archive_below=0.05, actor="system"):
         """Temporal decay of importance + archival. Provenance is preserved;

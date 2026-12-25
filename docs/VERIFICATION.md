@@ -1,6 +1,6 @@
 # Verification & Honest Limits
 
-## What is proven (79 automated tests, all passing)
+## What is proven (90 automated tests, all passing)
 `python3 -m unittest discover -s tests` — domains/validators (math,
 software, physics units, legal, causal, verified-requires-provenance),
 memory (six dimensions, pre-commit rejection, versioning, tenant
@@ -23,8 +23,16 @@ offline recall/sync degradation, hardware detection, full API end-to-end
 on an ephemeral port (all endpoint groups, 422 on invalid records), and
 auth (key required, RBAC, tenant scoping).
 
-Benchmark: measured baseline-vs-MCA-X numbers in BENCHMARKS.md — a tie on
-the small synthetic set; no quality improvement claimed.
+Benchmark v2 (280 records / 40 queries, identical corpus, queries,
+top-k and context cap): MCA-X beats conventional flattened-chunk RAG on
+precision@5 (0.400 vs 0.200), recall (1.000 vs 0.500), multi-hop
+accuracy (1.000 vs 0.000), citation coverage (1.000 vs 0.000),
+unsupported-conclusion rate (0.000 vs 0.667) and mean context tokens
+(165 vs 217), with per-mechanism ablations. The v1 seeded smoke still
+ties (too small to discriminate) and is kept as regression only.
+Model independence is test-proven: identical evidence bundle/context
+through extractive and stub OpenAI-compatible adapters, memory
+unchanged.
 
 ## Honest limits
 - **Not production-certified.** This is a founding release: single-process
@@ -32,6 +40,11 @@ the small synthetic set; no quality improvement claimed.
   proxy, the Postgres profile (or equivalent) for multi-writer scale,
   backup/restore drills, load testing, and security review. Do not claim
   production readiness beyond what tests prove.
+- Benchmark v2 is a deterministic synthetic corpus with controlled
+  distractors: it demonstrates mechanism effects, not real-world
+  retrieval quality. The comparator is BM25 keyword RAG; a dense-vector
+  RAG baseline would score higher on lexical-overlap queries. Natural
+  corpus + held-out queries + vector comparator is the next milestone.
 - Hashing embeddings are lexical, not trained semantic embeddings; swap in
   a real embedding model behind the same versioned-space metadata.
 - Domain classification is deterministic keyword scoring — transparent and

@@ -6,7 +6,15 @@ model-independent cognitive substrate: the LLM does generative language
 reasoning; MCA-X supplies persistent, typed, structured, evidence-aware,
 cross-domain memory and reasoning orchestration.
 
-**Founding release v0.1.0.** Zero-dependency Python 3.11+ (stdlib + SQLite)
+**Release v0.2.0.** Benchmark v2 (280 records, 40 queries, identical
+corpus/queries/top-k/context cap vs conventional flattened-chunk RAG):
+precision@5 **0.400 vs 0.200**, recall 1.000 vs 0.500, multi-hop
+accuracy **1.000 vs 0.000**, citation coverage **1.000 vs 0.000**,
+unsupported-conclusion rate **0.000 vs 0.667**, mean context tokens
+**165 vs 217** — synthetic controlled-distractor corpus, mechanism
+demonstration, not a real-world quality claim; see
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) for methodology, ablations,
+and caveats. Zero-dependency Python 3.11+ (stdlib + SQLite)
 core — every subsystem runs and is tested anywhere, CPU-only, air-gapped,
 or Android-edge-adjacent, with no install step. PostgreSQL/pgvector,
 Qdrant, TileDB, llama.cpp, Mamba, Outlines and friends are evaluated in
@@ -24,7 +32,7 @@ dependencies.
 
 ```bash
 cd mca-x
-python3 -m unittest discover -s tests        # 79 tests, no install needed
+python3 -m unittest discover -s tests        # 90 tests, no install needed
 python3 -m mca_x.benchmark                   # baseline vs MCA-X, measured
 python3 -m mca_x seed                        # seed demo dataset -> mca_x.db
 MCA_X_AUTH_DISABLED=1 python3 -m mca_x serve --seed   # http://127.0.0.1:8765

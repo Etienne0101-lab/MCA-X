@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.2.0 — Demonstrated retrieval advantage (2026-12-25)
+- Structured reranking: domain-confidence weight, entity-match boost,
+  epistemic weights (VERIFIED/OBSERVED up, HYPOTHETICAL strongly demoted,
+  CONTRADICTED excluded unless explicitly requested), temporal-validity
+  exclusion for present-tense queries (historical intent keeps expired
+  records), provenance-completeness boost, MMR near-duplicate suppression
+  (containment similarity so verbose copies cannot crowd distinct evidence).
+- Hypergraph expansion into the ranking: records linked via traversed
+  entities enter results with a graph-proximity score + explanation;
+  graph admission bypasses domain gating but never epistemic/temporal
+  exclusion.
+- Compact cited evidence context: one structured line per evidence record
+  (claim sentence, epistemic status, source, validity) with dedup and
+  adaptive assertable-evidence selection, replacing full chunks.
+- Unsupported-conclusion guard: asserted claims cite record + source;
+  hypothetical/contradicted/expired/unsourced evidence flagged, never
+  asserted; abstention when nothing is assertable.
+- Benchmark v2: deterministic 280-record / 40-query corpus with realistic
+  distractors (wrong-domain, expired, hypothetical, contradicted, verbose
+  duplicate, multi-hop, cross-domain) vs conventional flattened-chunk RAG
+  on identical corpus/queries/top-k/context cap. Measured: P@5 0.400 vs
+  0.200, recall 1.000 vs 0.500, multi-hop 1.000 vs 0.000, citation
+  coverage 1.000 vs 0.000, unsupported 0.000 vs 0.667, mean context
+  tokens 165 vs 217; per-mechanism ablations in docs/BENCHMARKS.md.
+  Synthetic-corpus caveat applies; v1 seeded smoke kept as regression.
+- Model-independence test: identical evidence bundle/context through
+  extractive and stub OpenAI-compatible adapters, memory unchanged.
+- Store read caches (records/embeddings/contradictions, invalidated on
+  write). 90 tests.
+
 ## 0.1.0 — Founding release (2026-12-25)
 - Domain registry: 14 seeded versioned domains with per-domain validators
   (math, software, physics, legal, causal, cybersecurity, chemistry,

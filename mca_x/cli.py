@@ -64,6 +64,15 @@ def _bench_text(result):
                      f"nDCG@5={agg['ndcg_at_k']} coverage={agg['evidence_coverage']} "
                      f"p50={agg['latency_ms']['p50']}ms p95={agg['latency_ms']['p95']}ms")
     lines.append("structural: " + json.dumps(result["structural"]))
+    v2 = result.get("v2")
+    if v2:
+        lines.append(f"benchmark v2 ({v2['dataset']['records']} records, {v2['dataset']['queries']} queries):")
+        for name, a in v2["systems"].items():
+            lines.append(f"{name}: P@5={a['precision_at_k']} R@5={a['recall_at_k']} MRR={a['mrr']} "
+                         f"nDCG@5={a['ndcg_at_k']} multi_hop={a['multi_hop_accuracy']} "
+                         f"citation_coverage={a['provenance_citation_coverage']} "
+                         f"unsupported={a['unsupported_conclusion_rate']} "
+                         f"mean_context_tokens={a['mean_context_tokens']} p50={a['latency_ms']['p50']}ms")
     return "\n".join(lines)
 
 if __name__ == "__main__":
