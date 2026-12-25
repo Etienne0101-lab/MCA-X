@@ -104,6 +104,10 @@ class Gateway:
                 lines.append(f'mca_x_records{{table="{table}",tenant="{tenant}"}} {count}')
         except Exception:
             pass
+        try:
+            lines += self._fabric().prometheus_lines(tenant)
+        except Exception:
+            pass  # MXMF metrics are additive; never break /metrics
         provider = emb.provider_status()
         lines.append(f'mca_x_embedding_production_semantic {1 if provider["production_semantic"] else 0}')
         lines.append(f'mca_x_dev_mode {1 if self.dev_mode else 0}')
@@ -253,6 +257,94 @@ class Gateway:
             need("reader"); return 200, s.get_trace(path.rsplit("/",1)[1], tenant)
         if method == "GET" and path == "/api/v1/audit":
             need("admin"); return 200, {"audit": s.audit_log(tenant)}
+        # ---- MXMF Memory Fabric (v0.4.0, additive; existing APIs unchanged)
+        if path.startswith("/api/v1/mxmf/"):
+            return self._dispatch_mxmf(method, path, body, role, tenant)
+        raise ValidationError(f"no route for {method} {path}")
+
+    def _fabric(self):
+        fabric = getattr(self, "_mxmf_fabric", None)
+        if fabric is None:
+            from .mxmf import MemoryFabric
+            fabric = MemoryFabric(
+                self.store,
+                profile=os.environ.get("MXMF_PROFILE", "BALANCED"),
+                encrypt=os.environ.get("MXMF_ENCRYPT", "").lower()
+                in ("1", "true", "yes"))
+            self._mxmf_fabric = fabric
+        return fabric
+
+    def _dispatch_mxmf(self, method, path, body, role, tenant):
+        import base64
+        def need(r): self.authorize(role, r)
+        fabric = self._fabric()
+        if method == "GET" and path == "/api/v1/mxmf/codecs":
+            need("reader")
+            from .mxmf import codecs as mxmf_codecs
+            return 200, {"codecs": mxmf_codecs.registry_report(),
+                         "profiles": mxmf_codecs.PROFILES}
+        if method == "GET" and path == "/api/v1/mxmf/metrics":
+            need("reader"); return 200, fabric.metrics(tenant)
+        if method == "POST" and path == "/api/v1/mxmf/objects":
+            need("writer")
+            if body.get("data_b64") is not None:
+                data = base64.b64decode(body["data_b64"])
+            elif body.get("text") is not None:
+                data = body["text"].encode()
+            else:
+                raise ValidationError("mxmf object requires text or data_b64")
+            return 201, fabric.put(
+                data, tenant=tenant, actor=role,
+                data_type=body.get("data_type", "bytes"),
+                codec=body.get("codec"), tier=body.get("tier"),
+                domain_id=body.get("domain_id"),
+                memory_type=body.get("memory_type", "semantic"),
+                fidelity=body.get("fidelity", "exact"),
+                canonical=bool(body.get("canonical", True)),
+                importance=float(body.get("importance", 0.5)),
+                retention=body.get("retention", "standard"),
+                provenance=body.get("provenance"),
+                epistemic_status=body.get("epistemic_status", "UNKNOWN"),
+                entity_ids=body.get("entity_ids"))
+        if method == "GET" and path == "/api/v1/mxmf/objects":
+            need("reader")
+            return 200, {"objects": fabric.list_objects(tenant)}
+        m = re.fullmatch(r"/api/v1/mxmf/objects/([^/]+)", path)
+        if method == "GET" and m:
+            need("reader")
+            result = fabric.get(m.group(1), tenant, actor=role)
+            return 200, {"object": result["object"],
+                         "data_b64": base64.b64encode(result["data"]).decode(),
+                         "citation": result["citation"],
+                         "tier": result["tier"], "codec": result["codec"]}
+        if method == "DELETE" and m:
+            need("admin"); return 200, fabric.delete_object(
+                m.group(1), tenant, actor=role)
+        m = re.fullmatch(r"/api/v1/mxmf/objects/([^/]+)/tier", path)
+        if method == "POST" and m:
+            need("writer")
+            return 200, fabric.move_tier(m.group(1), body.get("tier", ""),
+                                         tenant, actor=role)
+        if method == "POST" and path == "/api/v1/mxmf/search":
+            need("reader")
+            return 200, {"objects": fabric.search_manifest(
+                tenant, domain_id=body.get("domain_id"),
+                entity_id=body.get("entity_id"),
+                epistemic_status=body.get("epistemic_status"),
+                memory_type=body.get("memory_type"), text=body.get("text"),
+                as_of=body.get("as_of"),
+                limit=int(body.get("limit", 50)))}
+        if method == "POST" and path == "/api/v1/mxmf/consolidate":
+            need("writer"); return 200, fabric.consolidate(tenant, actor=role)
+        if method == "POST" and path == "/api/v1/mxmf/archive-record":
+            need("writer")
+            return 201, fabric.archive_record(body.get("record_id", ""),
+                                              tenant, actor=role,
+                                              tier=body.get("tier", "T2"))
+        if method == "POST" and path == "/api/v1/mxmf/predict":
+            need("reader")
+            return 200, fabric.predict(tenant, body.get("context_domain"),
+                                       body.get("budget"))
         raise ValidationError(f"no route for {method} {path}")
 
 def openapi_document() -> dict:
@@ -275,6 +367,13 @@ def openapi_document() -> dict:
         ("/api/v1/models",["get"]),("/api/v1/health",["get"]),("/api/v1/ready",["get"]),
         ("/api/v1/metrics",["get"]),("/api/v1/metrics/prometheus",["get"]),
         ("/api/v1/traces/{trace_id}",["get"]),("/api/v1/audit",["get"]),
+        ("/api/v1/mxmf/objects",["get","post"]),
+        ("/api/v1/mxmf/objects/{object_id}",["get","delete"]),
+        ("/api/v1/mxmf/objects/{object_id}/tier",["post"]),
+        ("/api/v1/mxmf/search",["post"]),("/api/v1/mxmf/consolidate",["post"]),
+        ("/api/v1/mxmf/archive-record",["post"]),
+        ("/api/v1/mxmf/predict",["post"]),("/api/v1/mxmf/codecs",["get"]),
+        ("/api/v1/mxmf/metrics",["get"]),
     ]:
         paths[p] = {m: {"summary": f"{m.upper()} {p}", "responses": {"200": {"description": "OK"}},
                         "security": [{"apiKey": []}]} for m in methods}

@@ -1,0 +1,687 @@
+"""MXMF core: unified memory access over tiered, content-addressable,
+selectively-decompressed segments (MXMF-5/8/11 + integrity/recovery).
+
+Storage: additive SQLite tables (mxmf_*) in the MCA-X database +
+filesystem content-addressable segments when the DB is a file (segment
+bytes in SQLite blob for :memory:). Rollback = drop mxmf_* tables;
+canonical MCA-X records are never touched. Tenant isolation: segment
+ids are tenant-scoped hashes and no compression dictionary is shared
+across tenants (each object encodes independently).
+
+Selective retrieval: manifest search reads metadata only; get() reads
+and decodes exactly one segment (read counters prove it in tests).
+"""
+from __future__ import annotations
+import hashlib, json, os, threading, time
+from collections import OrderedDict
+from .. import envelope as env_mod
+from ..util import (NotFoundError, ValidationError, canonical_json, new_id,
+                    now_iso, sha256_hex)
+from . import acmm, codecs
+from .objects import build_object, object_hash, validate_object
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS mxmf_objects(
+  object_id TEXT PRIMARY KEY, tenant_id TEXT, domain_id TEXT,
+  memory_type TEXT, record_id TEXT, tier TEXT, fidelity TEXT,
+  canonical INTEGER, content_hash TEXT, segment_id TEXT,
+  priority REAL, metadata TEXT, created_at TEXT, updated_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_mxmf_obj ON mxmf_objects(tenant_id, domain_id, tier);
+CREATE INDEX IF NOT EXISTS idx_mxmf_hash ON mxmf_objects(tenant_id, content_hash);
+CREATE TABLE IF NOT EXISTS mxmf_segments(
+  segment_id TEXT PRIMARY KEY, tenant_id TEXT, codec TEXT, codec_version TEXT,
+  profile TEXT, lossy INTEGER, params TEXT, raw_len INTEGER, stored_len INTEGER,
+  refcount INTEGER DEFAULT 1, encrypted INTEGER DEFAULT 0,
+  location TEXT, blob BLOB, created_at TEXT);
+CREATE TABLE IF NOT EXISTS mxmf_access(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT, object_id TEXT,
+  domain_id TEXT, action TEXT, ts TEXT);
+CREATE TABLE IF NOT EXISTS mxmf_audit(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT, actor TEXT,
+  action TEXT, detail TEXT, ts TEXT);
+CREATE TABLE IF NOT EXISTS mxmf_counters(
+  tenant_id TEXT, name TEXT, value REAL DEFAULT 0,
+  PRIMARY KEY(tenant_id, name));
+CREATE TABLE IF NOT EXISTS mxmf_predictions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT, context_domain TEXT,
+  object_id TEXT, hit INTEGER DEFAULT 0, ts TEXT);
+CREATE TABLE IF NOT EXISTS mxmf_artifacts(
+  artifact_id TEXT PRIMARY KEY, tenant_id TEXT, name TEXT, version TEXT,
+  base_version TEXT, content_hash TEXT, size INTEGER, manifest TEXT,
+  provenance TEXT, licence TEXT, created_at TEXT,
+  UNIQUE(tenant_id, name, version));
+"""
+
+TIER_CODEC = {  # (data_type-agnostic default per tier; policy still applies)
+    "T1": ("zlib", {"level": 1}), "T2": (None, {}),
+    "T3": ("lzma", {"preset": 6}), "T4": ("lzma", {"preset": 9}),
+}
+
+
+class MemoryFabric:
+    def __init__(self, store, segment_root=None, profile="BALANCED",
+                 t0_capacity=128, encrypt=False, weights=None,
+                 domain_overrides=None):
+        if not hasattr(store, "conn"):
+            raise ValidationError(
+                "MXMF segment store requires the SQLite profile in v0.4.0; "
+                "Postgres DDL ships in database/postgres/003_mxmf.sql and "
+                "the pg fabric backend is the next milestone (existing "
+                "MCA-X APIs are unaffected)")
+        self.store = store
+        self.conn = store.conn
+        self.profile = profile
+        self.weights = weights
+        self.domain_overrides = domain_overrides
+        self.encrypt = encrypt
+        self._fernet = None
+        if encrypt:
+            self._fernet = self._load_fernet()  # fail-closed
+        if segment_root is None and getattr(store, "path", ":memory:") != ":memory:":
+            segment_root = os.path.abspath(store.path) + ".mxmf-segments"
+        self.segment_root = segment_root
+        if segment_root:
+            os.makedirs(segment_root, exist_ok=True)
+        self._t0 = OrderedDict()
+        self.t0_capacity = t0_capacity
+        self.segment_reads = {}   # segment_id -> reads (selectivity proof)
+        self._lock = threading.RLock()
+        self.predictive_enabled = True
+        self.prediction_budget = 8
+        with self._lock:
+            self.conn.executescript(SCHEMA)
+            self.conn.commit()
+
+    # ---------------------------------------------------------- encryption
+    @staticmethod
+    def _load_fernet():
+        key = os.environ.get("MXMF_ENCRYPTION_KEY", "")
+        if not key:
+            raise ValidationError(
+                "encryption requested but MXMF_ENCRYPTION_KEY is not set "
+                "(fail-closed; generate a Fernet key and set it in env)")
+        try:
+            from cryptography.fernet import Fernet
+        except ImportError:
+            raise ValidationError(
+                "encryption requested but 'cryptography' extra is not "
+                "installed: pip install 'mca-x[encryption]' (fail-closed; "
+                "MXMF never rolls custom crypto)")
+        return Fernet(key.encode())
+
+    # ------------------------------------------------------------- helpers
+    def _counter(self, tenant, name, delta=1.0):
+        self.conn.execute(
+            "INSERT INTO mxmf_counters VALUES(?,?,?) ON CONFLICT(tenant_id,name) "
+            "DO UPDATE SET value=value+excluded.value", (tenant, name, delta))
+
+    def _audit(self, tenant, actor, action, detail):
+        self.conn.execute("INSERT INTO mxmf_audit(tenant_id,actor,action,detail,ts) "
+                          "VALUES(?,?,?,?,?)",
+                          (tenant, actor, action, canonical_json(detail), now_iso()))
+
+    def _segment_path(self, tenant, segment_id):
+        return os.path.join(self.segment_root, tenant, segment_id[:2],
+                            segment_id)
+
+    def _write_segment(self, tenant, encoded, meta):
+        # tenant-scoped id: identical bytes in another tenant never share
+        # a segment or a compression context (no cross-tenant leakage)
+        segment_id = sha256_hex(tenant + "\0" + sha256_hex(encoded))
+        row = self.conn.execute(
+            "SELECT segment_id FROM mxmf_segments WHERE segment_id=?",
+            (segment_id,)).fetchone()
+        if row:
+            self.conn.execute("UPDATE mxmf_segments SET refcount=refcount+1 "
+                              "WHERE segment_id=?", (segment_id,))
+            return segment_id, True
+        stored = encoded
+        encrypted = 0
+        if self.encrypt:  # compress-then-encrypt, per-object segment
+            stored = self._fernet.encrypt(encoded); encrypted = 1
+        location, blob = None, None
+        if self.segment_root:
+            location = self._segment_path(tenant, segment_id)
+            os.makedirs(os.path.dirname(location), exist_ok=True)
+            tmp = location + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(stored)
+            os.replace(tmp, location)
+        else:
+            blob = stored
+        self.conn.execute(
+            "INSERT INTO mxmf_segments VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (segment_id, tenant, meta["codec"], meta["codec_version"],
+             meta["profile"], 1 if meta["lossy"] else 0,
+             canonical_json(meta["params"]), meta["raw_len"],
+             len(stored), 1, encrypted, location, blob, now_iso()))
+        return segment_id, False
+
+    def _read_segment(self, segment_id, tenant):
+        row = self.conn.execute(
+            "SELECT * FROM mxmf_segments WHERE segment_id=? AND tenant_id=?",
+            (segment_id, tenant)).fetchone()
+        if not row:
+            raise NotFoundError(f"segment {segment_id} not found for tenant")
+        self.segment_reads[segment_id] = self.segment_reads.get(segment_id, 0) + 1
+        self._counter(tenant, "segment_reads")
+        if row["location"]:
+            with open(row["location"], "rb") as f:
+                stored = f.read()
+        else:
+            stored = bytes(row["blob"])
+        if row["encrypted"]:
+            fernet = self._fernet or self._load_fernet()
+            stored = fernet.decrypt(stored)
+        meta = {"codec": row["codec"], "codec_version": row["codec_version"],
+                "profile": row["profile"], "lossy": bool(row["lossy"]),
+                "params": json.loads(row["params"] or "{}")}
+        return codecs.decode_with_meta(stored, meta), meta
+
+    def _release_segment(self, segment_id):
+        row = self.conn.execute(
+            "SELECT refcount, location FROM mxmf_segments WHERE segment_id=?",
+            (segment_id,)).fetchone()
+        if not row:
+            return
+        if row["refcount"] <= 1:
+            self.conn.execute("DELETE FROM mxmf_segments WHERE segment_id=?",
+                              (segment_id,))
+            if row["location"] and os.path.exists(row["location"]):
+                os.remove(row["location"])
+        else:
+            self.conn.execute("UPDATE mxmf_segments SET refcount=refcount-1 "
+                              "WHERE segment_id=?", (segment_id,))
+
+    # ----------------------------------------------------------------- put
+    def put(self, data: bytes, *, tenant="default", actor="system",
+            data_type="bytes", codec=None, tier=None, **obj_kwargs) -> dict:
+        if not isinstance(data, (bytes, bytearray)):
+            raise ValidationError("MXMF put expects bytes")
+        data = bytes(data)
+        obj = build_object(data, tenant_id=tenant, **obj_kwargs)
+        score = acmm.priority(obj, self.weights, self.domain_overrides)
+        tier = tier or acmm.assign_tier(obj, score["score"], self.profile)
+        if tier == "T0":
+            tier = "T1"  # T0 is a cache overlay; persistent tier is >= T1
+        encoded, meta = self._encode_for_tier(data, tier, data_type,
+                                              obj["fidelity_requirement"],
+                                              codec)
+        with self._lock:
+            segment_id, deduped = self._write_segment(tenant, encoded, meta)
+            obj["compression"] = meta
+            obj["storage"] = {"tier": tier, "segment_id": segment_id,
+                              "offset": 0, "length": len(data),
+                              "encrypted": bool(self.encrypt)}
+            obj["priority"] = score
+            obj["object_hash"] = object_hash(obj)
+            errors = validate_object(obj)
+            if errors:
+                raise ValidationError(f"invalid memory object: {errors}")
+            self.conn.execute(
+                "INSERT INTO mxmf_objects VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (obj["object_id"], tenant, obj["domain_id"], obj["memory_type"],
+                 obj["record_id"], tier, obj["fidelity_requirement"],
+                 1 if obj["canonical_object"] else 0,
+                 obj["integrity"]["content_hash"], segment_id,
+                 score["score"], canonical_json(obj), obj["created_at"],
+                 obj["updated_at"]))
+            self._counter(tenant, "objects_put")
+            if deduped:
+                self._counter(tenant, "exact_dedup_hits")
+            self._audit(tenant, actor, "put", {"object_id": obj["object_id"],
+                                               "tier": tier, "codec": meta["codec"]})
+            self.conn.commit()
+        return obj
+
+    def _encode_for_tier(self, data, tier, data_type, fidelity, codec=None):
+        if codec:
+            return codecs.encode_with_policy(data, data_type, fidelity,
+                                             self.profile, requested=codec)
+        tier_codec, params = TIER_CODEC.get(tier, (None, {}))
+        if tier_codec and data_type == "bytes":
+            return codecs.encode_with_policy(data, data_type, fidelity,
+                                             self.profile,
+                                             requested=tier_codec,
+                                             params=params)
+        return codecs.encode_with_policy(data, data_type, fidelity, self.profile)
+
+    # ----------------------------------------------------------------- get
+    def _row(self, object_id, tenant):
+        row = self.conn.execute(
+            "SELECT * FROM mxmf_objects WHERE object_id=? AND tenant_id=?",
+            (object_id, tenant)).fetchone()
+        if not row:
+            raise NotFoundError(f"mxmf object {object_id} not found")
+        return row
+
+    def get_metadata(self, object_id, tenant="default") -> dict:
+        return json.loads(self._row(object_id, tenant)["metadata"])
+
+    def get(self, object_id, tenant="default", actor="system") -> dict:
+        """Selective retrieval: decode exactly this object's segment,
+        verify integrity, return data + provenance envelope."""
+        with self._lock:
+            cache_key = (tenant, object_id)
+            if cache_key in self._t0:
+                self._t0.move_to_end(cache_key)
+                self._counter(tenant, "t0_hits")
+                self.conn.commit()
+                return self._t0[cache_key]
+            row = self._row(object_id, tenant)
+            obj = json.loads(row["metadata"])
+            started = time.perf_counter()
+            data, meta = self._read_segment(row["segment_id"], tenant)
+            if sha256_hex(data) != obj["integrity"]["content_hash"]:
+                self._counter(tenant, "integrity_failures")
+                self.conn.commit()
+                raise ValidationError(
+                    f"integrity failure for {object_id}: content hash "
+                    "mismatch (corrupted segment; canonical record, if "
+                    "any, is untouched)")
+            obj = dict(obj)
+            obj["access_count"] = int(obj.get("access_count", 0)) + 1
+            obj["last_accessed"] = now_iso()
+            obj["object_hash"] = object_hash(obj)
+            self.conn.execute(
+                "UPDATE mxmf_objects SET metadata=?, updated_at=? WHERE object_id=?",
+                (canonical_json(obj), obj["last_accessed"], object_id))
+            self.conn.execute(
+                "INSERT INTO mxmf_access(tenant_id,object_id,domain_id,action,ts) "
+                "VALUES(?,?,?,?,?)",
+                (tenant, object_id, obj.get("domain_id"), "get", now_iso()))
+            self.conn.execute(
+                "UPDATE mxmf_predictions SET hit=1 WHERE tenant_id=? AND "
+                "object_id=? AND hit=0", (tenant, object_id))
+            self._counter(tenant, "objects_retrieved")
+            self._counter(tenant, "retrieval_latency_ms_total",
+                          (time.perf_counter() - started) * 1000)
+            self.conn.commit()
+            result = {"object": obj, "data": data,
+                      "provenance": (obj["envelope"].get("provenance") or {}),
+                      "citation": env_mod.citation(obj["envelope"]),
+                      "tier": row["tier"], "codec": meta["codec"]}
+            if row["tier"] in ("T1", "T2"):
+                self._t0[cache_key] = result
+                while len(self._t0) > self.t0_capacity:
+                    self._t0.popitem(last=False)
+            return result
+
+    def list_objects(self, tenant="default", tier=None, domain_id=None,
+                     limit=200):
+        q = "SELECT metadata FROM mxmf_objects WHERE tenant_id=?"
+        args = [tenant]
+        if tier:
+            q += " AND tier=?"; args.append(tier)
+        if domain_id:
+            q += " AND domain_id=?"; args.append(domain_id)
+        q += " ORDER BY priority DESC LIMIT ?"; args.append(int(limit))
+        return [json.loads(r["metadata"])
+                for r in self.conn.execute(q, args).fetchall()]
+
+    def search_manifest(self, tenant="default", domain_id=None, entity_id=None,
+                        epistemic_status=None, memory_type=None, text=None,
+                        as_of=None, limit=50):
+        """MMI manifest search: metadata only, zero segment decompression."""
+        objs = self.list_objects(tenant, domain_id=domain_id, limit=10000)
+        out = []
+        for o in objs:
+            env = o["envelope"]
+            if entity_id and entity_id not in (o.get("entity_ids") or []):
+                continue
+            if epistemic_status and env.get("epistemic_status") != epistemic_status:
+                continue
+            if memory_type and o.get("memory_type") != memory_type:
+                continue
+            if as_of:
+                t = env.get("temporal") or {}
+                if t.get("valid_from") and str(t["valid_from"]) > str(as_of):
+                    continue
+                if t.get("valid_until") and str(as_of) > str(t["valid_until"]):
+                    continue
+            if text and text.lower() not in canonical_json(o).lower():
+                continue
+            out.append(o)
+            if len(out) >= limit:
+                break
+        return out
+
+    # ------------------------------------------------------------ tier ops
+    def move_tier(self, object_id, tier, tenant="default", actor="system",
+                  _fail_after_segment_write=False):
+        """Promotion/demotion/archival/restoration/recompression.
+        New segment is written first; the object row swaps atomically, so
+        an interrupted migration leaves the object readable at its old tier."""
+        if tier not in ("T0", "T1", "T2", "T3", "T4"):
+            raise ValidationError("tier must be T0..T4")
+        with self._lock:
+            row = self._row(object_id, tenant)
+            obj = json.loads(row["metadata"])
+            if tier == "T0":  # promote into active cache
+                result = self.get(object_id, tenant, actor)
+                self._counter(tenant, "promotions"); self.conn.commit()
+                return {"object_id": object_id, "tier": "T0",
+                        "persistent_tier": row["tier"], "cached": True}
+            data, _ = self._read_segment(row["segment_id"], tenant)
+            if sha256_hex(data) != obj["integrity"]["content_hash"]:
+                raise ValidationError("integrity failure; migration aborted, "
+                                      "object unchanged")
+            data_type = ("structured_json"
+                         if obj["memory_type"] in ("record", "semantic",
+                                                   "summary_derivative")
+                         and data[:1] in (b"{", b"[") else "bytes")
+            encoded, meta = self._encode_for_tier(
+                data, tier, data_type, obj["fidelity_requirement"])
+            new_segment, _ = self._write_segment(tenant, encoded, meta)
+            if _fail_after_segment_write:  # fault-injection hook (tests)
+                self.conn.rollback()
+                raise ValidationError("simulated interrupted tier migration")
+            old_segment = row["segment_id"]
+            obj["compression"] = meta
+            obj["storage"] = {**obj["storage"], "tier": tier,
+                              "segment_id": new_segment}
+            obj["envelope"] = env_mod.with_derivation(
+                obj["envelope"], {"event": "tier_move", "from": row["tier"],
+                                  "to": tier, "codec": meta["codec"]})
+            obj["updated_at"] = now_iso()
+            obj["object_hash"] = object_hash(obj)
+            self.conn.execute(
+                "UPDATE mxmf_objects SET tier=?, segment_id=?, metadata=?, "
+                "updated_at=? WHERE object_id=?",
+                (tier, new_segment, canonical_json(obj), obj["updated_at"],
+                 object_id))
+            if new_segment != old_segment:
+                self._release_segment(old_segment)
+            self._t0.pop((tenant, object_id), None)
+            self._counter(tenant, "promotions" if tier < row["tier"]
+                          else "demotions")
+            self._audit(tenant, actor, "tier_move",
+                        {"object_id": object_id, "from": row["tier"],
+                         "to": tier, "codec": meta["codec"]})
+            self.conn.commit()
+            return obj
+
+    def delete_object(self, object_id, tenant="default", actor="system"):
+        with self._lock:
+            row = self._row(object_id, tenant)
+            self.conn.execute("DELETE FROM mxmf_objects WHERE object_id=?",
+                              (object_id,))
+            self._release_segment(row["segment_id"])
+            self._t0.pop((tenant, object_id), None)
+            self._audit(tenant, actor, "delete", {"object_id": object_id})
+            self.conn.commit()
+            return {"deleted": object_id}
+
+    # ------------------------------------------------- record integration
+    def archive_record(self, record_id, tenant="default", actor="system",
+                       tier="T2"):
+        """Archive a canonical MCA-X record into MXMF (exact fidelity;
+        the record itself is NOT deleted or altered)."""
+        rec = self.store.get_record(record_id, tenant)
+        envelope = self.store.get_envelope(record_id, tenant=tenant) \
+            if hasattr(self.store, "get_envelope") else None
+        payload = canonical_json({"record": rec, "envelope": envelope}).encode()
+        return self.put(payload, tenant=tenant, actor=actor,
+                        data_type="structured_json", tier=tier,
+                        domain_id=rec.get("domain_id"), memory_type="record",
+                        fidelity="exact", canonical=True,
+                        importance=rec.get("importance", 0.5),
+                        envelope=envelope, record_id=record_id,
+                        entity_ids=rec.get("entity_ids"))
+
+    def retrieve_record_context(self, object_id, tenant="default",
+                                query=""):
+        """Retrieve an archived record back into reasoning context with
+        envelope + citation intact (compact evidence line)."""
+        from ..retrieval import compact_evidence_line
+        result = self.get(object_id, tenant)
+        payload = json.loads(result["data"])
+        rec = payload["record"]
+        return {"record": rec, "envelope": payload.get("envelope"),
+                "citation": result["citation"],
+                "context_line": compact_evidence_line(
+                    query, rec, payload.get("envelope"))}
+
+    # ------------------------------------------------------- consolidation
+    def consolidation_report(self, tenant="default"):
+        objs = self.list_objects(tenant, limit=10000)
+        by_hash = {}
+        for o in objs:
+            by_hash.setdefault(o["integrity"]["content_hash"], []).append(
+                o["object_id"])
+        exact = [v for v in by_hash.values() if len(v) > 1]
+        return {"objects": len(objs), "exact_duplicate_groups": exact,
+                "near_duplicates": self._near_duplicates(objs, tenant),
+                "semantic_groups": self._semantic_groups(objs)}
+
+    def _shingles(self, data: bytes, k=5):
+        text = data.decode("utf-8", "replace").lower()
+        words = text.split()
+        return {" ".join(words[i:i + k]) for i in range(max(0, len(words) - k + 1))} \
+            or {text[:64]}
+
+    @staticmethod
+    def _minhash(shingles, n=32):
+        sig = []
+        for seed in range(n):
+            best = min((int(hashlib.sha256(f"{seed}:{s}".encode()).hexdigest()[:8], 16)
+                        for s in shingles), default=0)
+            sig.append(best)
+        return sig
+
+    def _near_duplicates(self, objs, tenant, threshold=0.7):
+        """MinHash near-duplicate detection — report only, never auto-merge."""
+        sigs = {}
+        for o in objs[:200]:
+            try:
+                data, _ = self._read_segment(o["storage"]["segment_id"], tenant)
+            except Exception:
+                continue
+            sigs[o["object_id"]] = self._minhash(self._shingles(data))
+        pairs = []
+        ids = list(sigs)
+        for i in range(len(ids)):
+            for j in range(i + 1, len(ids)):
+                a, b = sigs[ids[i]], sigs[ids[j]]
+                est = sum(1 for x, y in zip(a, b) if x == y) / len(a)
+                if est >= threshold:
+                    pairs.append({"a": ids[i], "b": ids[j],
+                                  "estimated_jaccard": round(est, 3),
+                                  "action": "report_only_never_auto_merged"})
+        return pairs
+
+    def _semantic_groups(self, objs, threshold=0.85):
+        from .. import embeddings as emb
+        vecs = {}
+        for o in objs[:200]:
+            text = canonical_json({"d": o.get("domain_id"),
+                                   "t": o.get("memory_type"),
+                                   "e": o.get("entity_ids")})
+            vecs[o["object_id"]] = emb.hashing_embedding(text)
+        groups, used = [], set()
+        for oid, v in vecs.items():
+            if oid in used:
+                continue
+            group = [oid]
+            for other, ov in vecs.items():
+                if other != oid and emb.cosine(v, ov) >= threshold:
+                    group.append(other)
+            if len(group) > 1:
+                groups.append(group); used.update(group)
+        return groups
+
+    def consolidate(self, tenant="default", actor="system",
+                    archive_below_priority=0.38):
+        """Reversible consolidation: exact-dedup accounting, derivative
+        summary object linked to canonicals, archival of low-priority
+        objects. Originals remain accessible; audit-logged."""
+        with self._lock:
+            report = self.consolidation_report(tenant)
+            objs = self.list_objects(tenant, limit=10000)
+            archived = []
+            for o in objs:
+                score = (o.get("priority") or {}).get("score", 0.5)
+                if score < archive_below_priority and \
+                        o["storage"]["tier"] in ("T1", "T2") and \
+                        o.get("retention_policy") == "standard" and \
+                        o.get("importance", 0) < 0.9:
+                    self.move_tier(o["object_id"], "T3", tenant, actor)
+                    archived.append(o["object_id"])
+            summary = None
+            if objs:
+                text = "\n".join(
+                    f"- {o['object_id']} domain={o.get('domain_id')} "
+                    f"type={o.get('memory_type')} tier={o['storage']['tier']} "
+                    f"epistemic={o['envelope'].get('epistemic_status')}"
+                    for o in objs[:100])
+                summary = self.put(
+                    text.encode(), tenant=tenant, actor=actor,
+                    memory_type="summary_derivative", fidelity="balanced",
+                    canonical=False,
+                    derived_from=[o["object_id"] for o in objs[:100]],
+                    provenance={"source_id": "mxmf-consolidation",
+                                "source_type": "derivative_summary"},
+                    epistemic_status="INFERRED", tier="T2")
+            self._counter(tenant, "consolidations")
+            self._audit(tenant, actor, "consolidate",
+                        {"archived": archived,
+                         "summary_object": summary["object_id"] if summary else None})
+            self.conn.commit()
+            return {"report": report, "archived_to_t3": archived,
+                    "summary_derivative": summary["object_id"] if summary else None,
+                    "reversible": True,
+                    "note": "canonical originals untouched; restore via tier move"}
+
+    def restore(self, object_id, tenant="default", actor="system"):
+        return self.move_tier(object_id, "T1", tenant, actor)
+
+    # ---------------------------------------------------- predictive (D)
+    def predict(self, tenant="default", context_domain=None, budget=None):
+        """Bounded predictive prefetch from access history + domain
+        transitions. Auto-disables when measured hit rate is poor."""
+        budget = min(int(budget or self.prediction_budget),
+                     self.prediction_budget)
+        stats = self.prediction_stats(tenant)
+        if stats["predictions"] >= 20 and stats["hit_rate"] < 0.2:
+            self.predictive_enabled = False
+        if not self.predictive_enabled:
+            return {"enabled": False, "prefetched": [],
+                    "reason": "auto-disabled: hit rate below threshold",
+                    "stats": stats}
+        rows = self.conn.execute(
+            "SELECT object_id, domain_id, COUNT(*) c FROM mxmf_access "
+            "WHERE tenant_id=? GROUP BY object_id ORDER BY c DESC LIMIT ?",
+            (tenant, budget * 3)).fetchall()
+        candidates = []
+        for r in rows:
+            obj = self.get_metadata(r["object_id"], tenant) \
+                if self._exists(r["object_id"], tenant) else None
+            if not obj:
+                continue
+            score = r["c"] + (5 if context_domain and
+                              obj.get("domain_id") == context_domain else 0)
+            candidates.append((score, obj))
+        candidates.sort(key=lambda x: -x[0])
+        prefetched = []
+        for _, obj in candidates[:budget]:
+            if (tenant, obj["object_id"]) not in self._t0:
+                self.get(obj["object_id"], tenant)
+                self.conn.execute(
+                    "INSERT INTO mxmf_predictions(tenant_id,context_domain,"
+                    "object_id,ts) VALUES(?,?,?,?)",
+                    (tenant, context_domain, obj["object_id"], now_iso()))
+                prefetched.append(obj["object_id"])
+        self.conn.commit()
+        return {"enabled": True, "prefetched": prefetched, "budget": budget,
+                "stats": self.prediction_stats(tenant)}
+
+    def _exists(self, object_id, tenant):
+        return self.conn.execute(
+            "SELECT 1 FROM mxmf_objects WHERE object_id=? AND tenant_id=?",
+            (object_id, tenant)).fetchone() is not None
+
+    def prediction_stats(self, tenant="default"):
+        row = self.conn.execute(
+            "SELECT COUNT(*) n, COALESCE(SUM(hit),0) h FROM mxmf_predictions "
+            "WHERE tenant_id=?", (tenant,)).fetchone()
+        n, h = row["n"], row["h"]
+        return {"predictions": n, "hits": h,
+                "hit_rate": round(h / n, 4) if n else None,
+                "enabled": self.predictive_enabled}
+
+    # ------------------------------------------------------------ metrics
+    def metrics(self, tenant="default") -> dict:
+        tiers = {}
+        for r in self.conn.execute(
+                "SELECT tier, COUNT(*) n FROM mxmf_objects WHERE tenant_id=? "
+                "GROUP BY tier", (tenant,)).fetchall():
+            tiers[r["tier"]] = r["n"]
+        seg = self.conn.execute(
+            "SELECT COALESCE(SUM(raw_len),0) raw, COALESCE(SUM(stored_len),0) "
+            "stored, COUNT(*) n FROM mxmf_segments WHERE tenant_id=?",
+            (tenant,)).fetchone()
+        by_codec = {}
+        for r in self.conn.execute(
+                "SELECT codec, COUNT(*) n, SUM(raw_len) raw, SUM(stored_len) "
+                "stored FROM mxmf_segments WHERE tenant_id=? GROUP BY codec",
+                (tenant,)).fetchall():
+            by_codec[r["codec"]] = {
+                "segments": r["n"], "raw_bytes": r["raw"],
+                "stored_bytes": r["stored"],
+                "ratio": round(r["raw"] / max(1, r["stored"]), 4)}
+        counters = {r["name"]: r["value"] for r in self.conn.execute(
+            "SELECT name, value FROM mxmf_counters WHERE tenant_id=?",
+            (tenant,)).fetchall()}
+        return {
+            "objects_by_tier": tiers,
+            "segments": seg["n"], "raw_bytes": seg["raw"],
+            "stored_bytes": seg["stored"],
+            "overall_ratio": round(seg["raw"] / max(1, seg["stored"]), 4),
+            "by_codec": by_codec, "counters": counters,
+            "t0_cached": len(self._t0),
+            "prediction": self.prediction_stats(tenant),
+            "profile": self.profile,
+            "codecs": codecs.registry_report(),
+        }
+
+    def prometheus_lines(self, tenant="default") -> list[str]:
+        m = self.metrics(tenant)
+        lines = []
+        for tier, n in sorted(m["objects_by_tier"].items()):
+            lines.append(f'mca_x_mxmf_objects{{tier="{tier}",tenant="{tenant}"}} {n}')
+        lines.append(f'mca_x_mxmf_stored_bytes{{tenant="{tenant}"}} {m["stored_bytes"]}')
+        lines.append(f'mca_x_mxmf_raw_bytes{{tenant="{tenant}"}} {m["raw_bytes"]}')
+        lines.append(f'mca_x_mxmf_compression_ratio{{tenant="{tenant}"}} {m["overall_ratio"]}')
+        for codec, c in sorted(m["by_codec"].items()):
+            lines.append(f'mca_x_mxmf_codec_ratio{{codec="{codec}",tenant="{tenant}"}} {c["ratio"]}')
+        for name, value in sorted(m["counters"].items()):
+            lines.append(f'mca_x_mxmf_{name}{{tenant="{tenant}"}} {value}')
+        lines.append(f'mca_x_mxmf_t0_cached{{tenant="{tenant}"}} {m["t0_cached"]}')
+        return lines
+
+    def verify_integrity(self, tenant="default") -> dict:
+        ok, bad = 0, []
+        for o in self.list_objects(tenant, limit=10000):
+            try:
+                data, _ = self._read_segment(o["storage"]["segment_id"], tenant)
+                if sha256_hex(data) == o["integrity"]["content_hash"] and \
+                        not validate_object(o):
+                    ok += 1
+                else:
+                    bad.append(o["object_id"])
+            except Exception as e:
+                bad.append({"object_id": o["object_id"], "error": str(e)})
+        return {"verified": ok, "failed": bad}
+
+    def rollback(self):
+        """Remove MXMF entirely; canonical MCA-X records untouched."""
+        with self._lock:
+            for table in ("mxmf_objects", "mxmf_segments", "mxmf_access",
+                          "mxmf_audit", "mxmf_counters", "mxmf_predictions",
+                          "mxmf_artifacts"):
+                self.conn.execute(f"DROP TABLE IF EXISTS {table}")
+            self.conn.commit()
+            self._t0.clear()
+        return {"rolled_back": True,
+                "note": "mxmf_* tables dropped; MCA-X records intact; "
+                        "segment files retained on disk for forensics"}

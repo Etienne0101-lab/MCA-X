@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mca-x"
-version = "0.3.0"
+version = "0.4.0"
 description = "MCA-X — Multidimensional Cognitive Architecture: typed multidimensional memory, domain registry, hypergraph, domain-gated retrieval, neuro-symbolic constraints, model-independent inference gateway"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -14,9 +14,12 @@ dependencies = []
 # Optional production extras — the core stays zero-dependency.
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.1"]
+zstd = ["zstandard>=0.22"]
+openzl = ["openzl>=0.3", "numpy>=1.26"]
+encryption = ["cryptography>=42"]
 pdf = ["pypdf>=4.0"]
 local-embeddings = ["sentence-transformers>=2.2"]
-all = ["psycopg[binary]>=3.1", "pypdf>=4.0", "sentence-transformers>=2.2"]
+all = ["psycopg[binary]>=3.1", "pypdf>=4.0", "sentence-transformers>=2.2", "zstandard>=0.22", "cryptography>=42"]
 
 [project.scripts]
 mca-x = "mca_x.cli:main"

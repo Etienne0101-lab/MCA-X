@@ -6,7 +6,17 @@ model-independent cognitive substrate: the LLM does generative language
 reasoning; MCA-X supplies persistent, typed, structured, evidence-aware,
 cross-domain memory and reasoning orchestration.
 
-**Release v0.3.0 — metadata-carrying vectors + real-world deployable.**
+**Release v0.4.0 — MCA-X Memory Fabric (MXMF).** Adaptive tiered
+compression/storage/retrieval beneath MCA-X memory: codec registry +
+policy engine (exact fidelity can never go lossy), ACMM tier placement
+T0–T4, selective segment retrieval, consolidation, vector/KV/model-
+artifact derivatives with quality gates — canonical originals never
+replaced, envelope carried end-to-end. See [docs/MXMF.md](docs/MXMF.md)
+and the source-verified [audit](docs/MXMF_AUDIT.md). Measured on the
+real repo docs corpus: lzma ratio 2.96, structured-json 2.69, vector
+derivatives recall@10 0.997 @4x (high) / 0.915 @8x (balanced).
+
+**v0.3.0 — metadata-carrying vectors + real-world deployable.**
 Every vector/representation now carries its full epistemic, temporal and
 provenance metadata envelope end-to-end (dedicated vector store,
 lifecycle-synced, integrity-hashed, metadata-filtered search — no
@@ -40,8 +50,10 @@ dependencies.
 
 ```bash
 cd mca-x
-python3 -m unittest discover -s tests        # 127 tests (3 Postgres, CI-gated), no install needed
+python3 -m unittest discover -s tests        # 155 tests (3 Postgres, CI-gated), no install needed
 python3 -m mca_x.benchmark                   # baseline vs MCA-X, measured
+python3 -m mca_x.mxmf.benchmark              # MXMF codecs/tiers/CMD, real corpus
+python3 -m mca_x mxmf codecs                 # codec registry + availability
 python3 -m mca_x seed                        # seed demo dataset -> mca_x.db
 MCA_X_DEV_MODE=1 python3 -m mca_x serve --seed   # local dev only: auth disabled, loudly logged
 curl -s localhost:8765/api/v1/health

@@ -1,6 +1,6 @@
 # Verification & Honest Limits
 
-## What is proven (127 automated tests; 124 run locally, 3 Postgres CI-gated)
+## What is proven (155 automated tests; 152 run locally, 3 Postgres CI-gated)
 `python3 -m unittest discover -s tests` — domains/validators (math,
 software, physics units, legal, causal, verified-requires-provenance),
 memory (six dimensions, pre-commit rejection, versioning, tenant
@@ -33,6 +33,15 @@ Synthetic mechanism suites: v3 metadata vectors vs plain dense (P@5
 0.000) and v2 vs flattened-chunk RAG (P@5 0.400 vs 0.200, multi-hop
 1.000 vs 0.000, unsupported 0.000 vs 0.667) with ablations; v1 smoke
 ties and is regression only. See docs/BENCHMARKS.md.
+MXMF (v0.4.0, 28 tests): lossless codec round-trips byte-exact,
+exact-fidelity lossy refusal, structured-json columnar exactness, fuzz
+corruption, property-style random objects, ACMM important-old-stays-hot,
+selective retrieval segment-read counters, tenant-isolated dedup,
+archive-record into cited context, consolidation reversibility,
+corrupted-segment detection, interrupted-migration safety, rollback
+with records intact, encryption fail-closed, predictive budget +
+auto-disable, vector quality gates, KV cache exact/compressed/eviction,
+model-artifact dedup/delta/rollback byte-exact, MXMF API + Prometheus.
 Model independence is test-proven: identical evidence bundle/context
 through extractive and stub OpenAI-compatible adapters, memory
 unchanged.

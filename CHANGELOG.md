@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.0 — MCA-X Memory Fabric (MXMF) (2026-12-25)
+- Native memory fabric beneath MCA-X (additive mxmf_* tables + filesystem
+  content-addressable segments; rollback tested; existing APIs/records
+  unchanged). Source-verified audit: docs/MXMF_AUDIT.md.
+- MemoryObject schema extending the metadata envelope; codec registry +
+  CCO policy (identity/zlib/gzip/bz2/lzma/structured-json columnar/
+  delta/zstd/openzl-optional/vector-quant); exact fidelity can never
+  receive a lossy codec; canonical objects never stored lossily.
+- ACMM explainable priority scoring + logical tiers T0-T4, selective
+  segment retrieval (manifest search decompresses nothing), atomic tier
+  migration, integrity verification, tenant-isolated compression,
+  optional Fernet encryption (fail-closed).
+- Consolidation: exact dedup, MinHash near-dup report-only, semantic
+  grouping, INFERRED summary derivatives, reversible archival.
+- Specialized: TurboQuant-style vector derivatives with recall quality
+  gates (not official TurboQuant), local KV cache-boundary infra (not
+  KVTC), ZipLLM-principle model artifact repository (byte-exact),
+  neural archival experimental/disabled. OpenZL real via optional extra
+  (wheel 0.3.0 venv-verified), capability-detected.
+- Predictive prefetch (budgeted, auto-disable), hardware detection,
+  deployment profiles incl. LOW-POWER-EDGE, Prometheus MXMF metrics,
+  /api/v1/mxmf/* endpoints, mca-x mxmf CLI, Postgres DDL 003.
+- Benchmark on real repo docs corpus (12 docs/63KB): lzma 2.96x,
+  structured-json 2.69x, vector recall@10 0.997@4x / 0.915@8x, CMD per
+  profile; honest unavailable/experimental labelling throughout.
+- 155 tests (152 local pass, 3 Postgres CI-gated); 28 new MXMF tests.
+
 ## 0.3.0 — Metadata-carrying vectors + real-world deployable (2026-12-25)
 - MetadataEnvelope on every representation: epistemic status, temporal
   validity/supersession, provenance with append-only derivation chain,

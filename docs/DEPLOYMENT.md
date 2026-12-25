@@ -153,3 +153,26 @@ docs/BENCHMARKS.md for measured real-data numbers and licences.
 build-and-run smoke; Postgres/pgvector service integration tests +
 pg_dump drill. Docker/Postgres proofs therefore run in CI; everything
 else is proven locally — see docs/VERIFICATION.md for the exact split.
+
+## MXMF Memory Fabric (v0.4.0)
+
+- Profile via `MXMF_PROFILE` (RESPONSIVENESS/BALANCED/DENSITY/
+  LOW-POWER-EDGE/ARCHIVAL). Segments live beside the SQLite DB
+  (`<db>.mxmf-segments/`) — include that directory in backups alongside
+  the DB file; objects reference segments by id, both are required.
+- Optional codecs: `pip install 'mca-x[openzl]'` (format-aware,
+  BSD), `pip install 'mca-x[zstd]'`. Absent codecs are reported
+  unavailable and policy falls back honestly; historical objects keep
+  codec name+version+params.
+- Encryption at rest: `pip install 'mca-x[encryption]'`,
+  `MXMF_ENCRYPT=1`, `MXMF_ENCRYPTION_KEY=<Fernet key>` (env only,
+  fail-closed). Losing the key loses encrypted segments — back it up
+  in your secret manager, never in the repo.
+- Postgres profile: MXMF DDL is `database/postgres/003_mxmf.sql`; the
+  pg fabric backend is the next milestone — MXMF endpoints currently
+  require the SQLite/filesystem segment profile and error clearly
+  otherwise. Existing MCA-X APIs work on both profiles.
+- Rollback: drop `mxmf_*` tables (canonical records untouched);
+  segment files retained for forensics.
+- Monitoring: Prometheus `mca_x_mxmf_*` series; alert on
+  `mca_x_mxmf_integrity_failures > 0`.

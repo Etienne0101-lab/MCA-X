@@ -1,0 +1,434 @@
+"""MXMF codec registry + Compression/Codec Orchestrator (CCO).
+
+Every codec declares name/version/licence/data types/lossiness/platforms/
+hardware/complexity/reconstruction needs/limitations/compatibility.
+Real codecs: identity, zlib, gzip, bz2, lzma (stdlib), structured-json
+(columnar transform + lossless), delta (numeric byte streams), zstd
+(optional `zstandard` extra or system `zstd` binary, capability-detected),
+openzl (optional `openzl` extra, capability-detected — verified working
+with the 0.3.0 wheel in a venv; absent = honest unavailable + fallback),
+vector-quant (seeded random-rotation scalar quantization, TurboQuant-STYLE
+research adapter — explicitly NOT official TurboQuant, which has no
+official implementation; lossy, derivatives only).
+
+Policy invariants (enforced, tested):
+- exact-fidelity objects can NEVER be assigned a lossy codec;
+- unknown data -> safe proven lossless fallback;
+- no codec stacking unless a named benchmarked profile says so;
+- historical objects keep codec name+version+params to decode forever.
+"""
+from __future__ import annotations
+import bz2, gzip, hashlib, importlib.util, io, json, lzma, math, os, random
+import shutil, struct, subprocess, zlib
+from ..util import ValidationError, canonical_json
+
+FIDELITIES = ("exact", "high", "balanced", "archival")
+VECTOR_PROFILES = {  # bits/coordinate; full = float32 canonical
+    "full": None, "high": 8, "balanced": 4, "density": 3, "archival": 2}
+
+
+class CodecUnavailable(ValidationError):
+    status = 503
+
+
+def _zstd_module():
+    return importlib.util.find_spec("zstandard") is not None
+
+
+def _zstd_binary():
+    return shutil.which("zstd")
+
+
+def _openzl_available():
+    return importlib.util.find_spec("openzl") is not None and \
+        importlib.util.find_spec("numpy") is not None
+
+
+# ---------------------------------------------------------------- codecs
+class Codec:
+    name = "base"; version = "1"; licence = "MIT (MCA-X)"; lossy = False
+    data_types = ("bytes",); platforms = ("any",); hardware = "cpu"
+    encode_complexity = "O(n)"; decode_complexity = "O(n)"
+    reconstruction = "decoder only"; limitations = ""
+    compatibility = "stable"
+
+    def available(self): return True
+    def encode(self, data: bytes, params=None): return data, {}
+    def decode(self, data: bytes, params=None): return data
+    def describe(self):
+        return {"name": self.name, "version": self.version,
+                "licence": self.licence, "lossy": self.lossy,
+                "data_types": list(self.data_types),
+                "platforms": list(self.platforms), "hardware": self.hardware,
+                "encode_complexity": self.encode_complexity,
+                "decode_complexity": self.decode_complexity,
+                "reconstruction_requirements": self.reconstruction,
+                "limitations": self.limitations,
+                "compatibility_status": self.compatibility,
+                "available": self.available()}
+
+
+class Identity(Codec):
+    name = "identity"; limitations = "no compression; T0/T1 latency tier"
+
+
+class Zlib(Codec):
+    name = "zlib"; licence = "zlib licence (stdlib)"
+    limitations = "general-purpose DEFLATE"
+    def encode(self, data, params=None):
+        level = int((params or {}).get("level", 6))
+        return zlib.compress(data, level), {"level": level}
+    def decode(self, data, params=None): return zlib.decompress(data)
+
+
+class Gzip(Codec):
+    name = "gzip"; licence = "zlib licence (stdlib)"
+    limitations = "DEFLATE + gzip framing overhead vs zlib"
+    def encode(self, data, params=None):
+        level = int((params or {}).get("level", 6))
+        buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=level,
+                           mtime=0) as f:
+            f.write(data)
+        return buf.getvalue(), {"level": level}
+    def decode(self, data, params=None): return gzip.decompress(data)
+
+
+class Bz2(Codec):
+    name = "bz2"; licence = "BSD-style (stdlib)"
+    limitations = "slow encode; good ratio on text"
+    def encode(self, data, params=None):
+        level = int((params or {}).get("level", 9))
+        return bz2.compress(data, level), {"level": level}
+    def decode(self, data, params=None): return bz2.decompress(data)
+
+
+class Lzma(Codec):
+    name = "lzma"; licence = "public domain XZ (stdlib)"
+    limitations = "slowest encode; best stdlib ratio; archival tier"
+    def encode(self, data, params=None):
+        preset = int((params or {}).get("preset", 6))
+        return lzma.compress(data, preset=preset), {"preset": preset}
+    def decode(self, data, params=None): return lzma.decompress(data)
+
+
+class StructuredJson(Codec):
+    """Columnar transform for canonical-JSON record collections + zlib.
+
+    For a JSON list of flat objects (or single object): keys are stored
+    once, values column-wise — repeated key names / enum values collapse
+    before DEFLATE. Byte-exact: the transform is only used when canonical
+    re-serialisation reproduces the input exactly; otherwise raw+zlib.
+    This is the MCA-X-native structured profile benchmarked against plain
+    codecs (OpenZL is the external format-aware alternative when present).
+    """
+    name = "structured-json"; data_types = ("structured_json", "bytes")
+    limitations = "columnar path needs canonical JSON list/object of flat values"
+
+    def encode(self, data, params=None):
+        payload = None
+        try:
+            obj = json.loads(data)
+            if isinstance(obj, dict):
+                obj = [obj]; single = True
+            else:
+                single = False
+            if isinstance(obj, list) and obj and all(
+                    isinstance(r, dict) for r in obj):
+                keys = sorted({k for r in obj for k in r})
+                cols = [[r.get(k) for r in obj] for k in keys]
+                present = [[k in r for k in keys] for r in obj]
+                candidate = {"keys": keys, "cols": cols, "present": present,
+                             "single": single}
+                if self._reconstruct(candidate) == data:
+                    payload = b"C" + zlib.compress(
+                        canonical_json(candidate).encode(), 9)
+        except Exception:
+            payload = None
+        if payload is None:
+            payload = b"R" + zlib.compress(data, 9)
+        return payload, {"transform": "columnar" if payload[:1] == b"C" else "raw"}
+
+    @staticmethod
+    def _reconstruct(c):
+        rows = []
+        for i, pres in enumerate(c["present"]):
+            row = {k: c["cols"][j][i] for j, k in enumerate(c["keys"]) if pres[j]}
+            rows.append(row)
+        obj = rows[0] if c.get("single") else rows
+        return canonical_json(obj).encode()
+
+    def decode(self, data, params=None):
+        if not data:
+            raise ValidationError("structured-json: empty payload")
+        tag, body = data[:1], zlib.decompress(data[1:])
+        if tag == b"R":
+            return body
+        if tag == b"C":
+            return self._reconstruct(json.loads(body))
+        raise ValidationError(f"structured-json: bad tag {tag!r}")
+
+
+class Delta(Codec):
+    """Byte-delta transform + zlib for numeric/model byte streams."""
+    name = "delta"; data_types = ("numeric_bytes", "bytes")
+    limitations = "helps smooth numeric streams; can hurt random data (policy-gated)"
+    def encode(self, data, params=None):
+        if not data:
+            return b"", {}
+        out = bytearray(len(data)); prev = 0
+        for i, b in enumerate(data):
+            out[i] = (b - prev) & 0xFF; prev = b
+        return zlib.compress(bytes(out), 9), {}
+    def decode(self, data, params=None):
+        if not data:
+            return b""
+        raw = zlib.decompress(data); out = bytearray(len(raw)); prev = 0
+        for i, d in enumerate(raw):
+            prev = (prev + d) & 0xFF; out[i] = prev
+        return bytes(out)
+
+
+class Zstd(Codec):
+    name = "zstd"; licence = "BSD-3-Clause (Meta zstd)"
+    limitations = "needs optional zstandard extra or system zstd binary"
+    compatibility = "optional"
+    def available(self): return _zstd_module() or bool(_zstd_binary())
+    def encode(self, data, params=None):
+        level = int((params or {}).get("level", 3))
+        if _zstd_module():
+            import zstandard
+            return zstandard.ZstdCompressor(level=level).compress(data), \
+                {"level": level, "backend": "python-zstandard"}
+        exe = _zstd_binary()
+        if not exe:
+            raise CodecUnavailable("zstd unavailable: install mca-x[zstd] "
+                                   "or system zstd")
+        p = subprocess.run([exe, "-q", "-c", f"-{level}"], input=data,
+                           capture_output=True, timeout=120)
+        if p.returncode != 0:
+            raise CodecUnavailable(f"zstd binary failed: {p.stderr[:200]!r}")
+        return p.stdout, {"level": level, "backend": "system-zstd"}
+    def decode(self, data, params=None):
+        if _zstd_module():
+            import zstandard
+            return zstandard.ZstdDecompressor().decompress(
+                data, max_output_size=1 << 31)
+        exe = _zstd_binary()
+        if not exe:
+            raise CodecUnavailable("zstd decoder unavailable")
+        p = subprocess.run([exe, "-q", "-d", "-c"], input=data,
+                           capture_output=True, timeout=120)
+        if p.returncode != 0:
+            raise ValidationError(f"zstd decompress failed: {p.stderr[:200]!r}")
+        return p.stdout
+
+
+class OpenZL(Codec):
+    """Real OpenZL adapter (Meta, BSD licence) when the optional wheel is
+    installed. Verified locally with openzl 0.3.0 + numpy in a venv
+    (structured JSON round-trip exact). Absent -> unavailable, policy
+    falls back to structured-json/zstd/lzma; never faked."""
+    name = "openzl"; version = "0.3.0"; licence = "BSD (Meta Platforms)"
+    data_types = ("structured_json", "bytes", "numeric_bytes")
+    limitations = "optional extra mca-x[openzl] (needs numpy); format-aware graphs"
+    compatibility = "optional"
+    def available(self): return _openzl_available()
+    def _ctx(self):
+        import numpy as np  # noqa
+        from openzl import ext
+        from openzl.ext import graphs
+        comp = ext.Compressor()
+        comp.set_parameter(ext.CParam.FormatVersion, ext.MAX_FORMAT_VERSION)
+        comp.select_starting_graph(graphs.Compress()(comp))
+        ctx = ext.CCtx(); ctx.ref_compressor(comp)
+        ctx.set_parameter(ext.CParam.FormatVersion, ext.MAX_FORMAT_VERSION)
+        return ext, ctx
+    def encode(self, data, params=None):
+        if not self.available():
+            raise CodecUnavailable("openzl unavailable: pip install 'mca-x[openzl]'")
+        import numpy as np
+        ext, ctx = self._ctx()
+        arr = np.frombuffer(data, dtype=np.uint8)
+        return ctx.compress([ext.Input(ext.Type.Serial, arr)]), \
+            {"format_version": ext.MAX_FORMAT_VERSION, "graph": "Compress"}
+    def decode(self, data, params=None):
+        if not self.available():
+            raise CodecUnavailable("openzl decoder unavailable")
+        from openzl import ext
+        outs = ext.DCtx().decompress(data)
+        return b"".join(o.content.as_bytes() for o in outs)
+
+
+# ------------------------------------------------- vector quantization
+from functools import lru_cache
+
+@lru_cache(maxsize=16)
+def _rotation(dim: int, seed: int):
+    """Seeded random orthogonal matrix (Gram-Schmidt). Deterministic.
+    Cached: recomputing per vector dominated benchmark time."""
+    rng = random.Random(seed)
+    cols = []
+    for _ in range(dim):
+        v = [rng.gauss(0, 1) for _ in range(dim)]
+        for c in cols:
+            d = sum(a * b for a, b in zip(v, c))
+            v = [a - d * b for a, b in zip(v, c)]
+        n = math.sqrt(sum(x * x for x in v)) or 1.0
+        cols.append([x / n for x in v])
+    return cols  # columns
+
+
+def quantize_vector(vec, bits: int, seed: int = 1234):
+    """TurboQuant-STYLE: random rotation -> per-coordinate scalar quantize.
+    Returns (packed_codes_bytes, params). NOT official TurboQuant."""
+    dim = len(vec)
+    norm = math.sqrt(sum(x * x for x in vec)) or 1.0
+    unit = [x / norm for x in vec]
+    rot = _rotation(dim, seed)
+    rotated = [sum(unit[i] * rot[j][i] for i in range(dim)) for j in range(dim)]
+    # rotated coords of a unit vector concentrate ~ N(0, 1/dim); clip at 3.5 sigma
+    sigma = 1.0 / math.sqrt(dim)
+    lo, hi = -3.5 * sigma, 3.5 * sigma
+    levels = (1 << bits) - 1
+    codes = []
+    for x in rotated:
+        c = round((min(max(x, lo), hi) - lo) / (hi - lo) * levels)
+        codes.append(c)
+    # bit-pack codes
+    packed = bytearray(); acc = 0; acc_bits = 0
+    for c in codes:
+        acc = (acc << bits) | c; acc_bits += bits
+        while acc_bits >= 8:
+            acc_bits -= 8
+            packed.append((acc >> acc_bits) & 0xFF)
+    if acc_bits:
+        packed.append((acc << (8 - acc_bits)) & 0xFF)
+    return bytes(packed), {"dim": dim, "bits": bits, "seed": seed,
+                            "norm": norm, "clip_sigma": 3.5}
+
+
+def dequantize_vector(packed: bytes, params: dict):
+    dim, bits, seed = params["dim"], params["bits"], params.get("seed", 1234)
+    norm = params.get("norm", 1.0)
+    sigma = 1.0 / math.sqrt(dim)
+    lo, hi = -3.5 * sigma, 3.5 * sigma
+    levels = (1 << bits) - 1
+    codes = []; acc = 0; acc_bits = 0; idx = 0
+    while len(codes) < dim:
+        while acc_bits < bits and idx < len(packed):
+            acc = (acc << 8) | packed[idx]; idx += 1; acc_bits += 8
+        acc_bits -= bits
+        codes.append((acc >> acc_bits) & levels)
+    rotated = [lo + (c / levels) * (hi - lo) for c in codes]
+    rot = _rotation(dim, seed)
+    unit = [sum(rotated[j] * rot[j][i] for j in range(dim)) for i in range(dim)]
+    return [x * norm for x in unit]
+
+
+class VectorQuant(Codec):
+    name = "vector-quant"; lossy = True; data_types = ("vector_f32",)
+    limitations = ("TurboQuant-STYLE research adapter (random rotation + "
+                   "scalar quantization); NOT official TurboQuant (no "
+                   "official implementation exists); derivatives only, "
+                   "canonical vectors preserved")
+    compatibility = "experimental"
+    def encode(self, data, params=None):
+        params = params or {}
+        dim = int(params.get("dim") or (len(data) // 4))
+        vec = list(struct.unpack(f"<{dim}f", data[:dim * 4]))
+        bits = int(params.get("bits", 4))
+        return quantize_vector(vec, bits, int(params.get("seed", 1234)))
+    def decode(self, data, params=None):
+        vec = dequantize_vector(data, params or {})
+        return struct.pack(f"<{len(vec)}f", *vec)
+
+
+REGISTRY = {c.name: c for c in
+            [Identity(), Zlib(), Gzip(), Bz2(), Lzma(), StructuredJson(),
+             Delta(), Zstd(), OpenZL(), VectorQuant()]}
+
+
+def get_codec(name: str) -> Codec:
+    codec = REGISTRY.get(name)
+    if codec is None:
+        raise ValidationError(f"unknown codec '{name}' (known: {sorted(REGISTRY)})")
+    return codec
+
+
+def registry_report() -> list[dict]:
+    return [REGISTRY[n].describe() for n in sorted(REGISTRY)]
+
+
+# ------------------------------------------------------------------ policy
+# Named, benchmarked profiles. Stacking happens ONLY inside these.
+PROFILES = {
+    "RESPONSIVENESS": {"structured": "identity", "bytes": "identity",
+                       "vector_bits": 8, "tier_bias": -1},
+    "BALANCED": {"structured": "structured-json", "bytes": "zlib",
+                 "vector_bits": 4, "tier_bias": 0},
+    "DENSITY": {"structured": "openzl", "bytes": "lzma",
+                "vector_bits": 3, "tier_bias": 1},
+    "LOW-POWER-EDGE": {"structured": "zlib", "bytes": "zlib",
+                       "vector_bits": 4, "tier_bias": 0,
+                       "deferred_compression": True},
+    "ARCHIVAL": {"structured": "lzma", "bytes": "lzma",
+                 "vector_bits": 2, "tier_bias": 2},
+}
+
+
+def select_codec(data_type: str = "bytes", fidelity: str = "exact",
+                 profile: str = "BALANCED", requested: str | None = None) -> Codec:
+    """CCO policy. Exact fidelity can never receive a lossy codec."""
+    if fidelity not in FIDELITIES:
+        raise ValidationError(f"fidelity must be one of {FIDELITIES}")
+    if requested:
+        codec = get_codec(requested)
+        if codec.lossy and fidelity == "exact":
+            raise ValidationError(
+                f"policy: lossy codec '{requested}' forbidden for "
+                "exact-fidelity object (canonical originals are never "
+                "replaced by lossy derivatives)")
+        if not codec.available():
+            raise CodecUnavailable(f"codec '{requested}' unavailable in this "
+                                   "environment (see registry report)")
+        return codec
+    prof = PROFILES.get(profile, PROFILES["BALANCED"])
+    if data_type == "vector_f32":
+        if fidelity == "exact":
+            return REGISTRY["identity"]
+        return REGISTRY["vector-quant"]
+    if data_type == "structured_json":
+        name = prof["structured"]
+        if name == "openzl" and not REGISTRY["openzl"].available():
+            name = "structured-json"  # honest fallback, recorded in metadata
+        return REGISTRY[name]
+    if data_type == "numeric_bytes":
+        return REGISTRY["delta"]
+    # unknown / generic bytes: safe proven lossless fallback
+    name = prof["bytes"]
+    codec = REGISTRY[name]
+    return codec if codec.available() else REGISTRY["zlib"]
+
+
+def encode_with_policy(data: bytes, data_type="bytes", fidelity="exact",
+                       profile="BALANCED", requested=None, params=None):
+    codec = select_codec(data_type, fidelity, profile, requested)
+    p = dict(params or {})
+    if codec.name == "vector-quant" and "bits" not in p:
+        p["bits"] = PROFILES.get(profile, PROFILES["BALANCED"])["vector_bits"]
+    encoded, used = codec.encode(data, p)
+    meta = {"codec": codec.name, "codec_version": codec.version,
+            "profile": profile, "lossy": codec.lossy, "params": used,
+            "raw_len": len(data), "stored_len": len(encoded),
+            "ratio": round(len(data) / max(1, len(encoded)), 4)}
+    return encoded, meta
+
+
+def decode_with_meta(encoded: bytes, meta: dict) -> bytes:
+    codec = get_codec(meta["codec"])
+    if not codec.available():
+        raise CodecUnavailable(
+            f"decoder for '{meta['codec']}' v{meta.get('codec_version')} "
+            "unavailable; object preserved, install the codec extra")
+    return codec.decode(encoded, meta.get("params") or {})

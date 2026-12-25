@@ -1,6 +1,6 @@
 # GitHub Actions CI. NOTE: copy this file to .github/workflows/mca-x-ci.yml
 # in the repo (the connector used to push cannot write .github/workflows/).
-# Stephen: re-paste this updated file for the v0.3.0 docker + postgres jobs.
+# Stephen: re-paste this updated file ONCE for v0.4.0 (docker + postgres + mxmf jobs).
 name: MCA-X CI
 on: [push, pull_request]
 jobs:
@@ -18,6 +18,12 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Run benchmark (synthetic mechanism regression)
         run: python -m mca_x.benchmark
+      - name: MXMF benchmark smoke (real repo docs corpus)
+        run: python -m mca_x.mxmf.benchmark
+      - name: MXMF OpenZL extra (real codec, optional dependency)
+        run: |
+          pip install 'openzl>=0.3' 'numpy>=1.26'
+          python -c "from mca_x.mxmf import codecs; d=b'structured '*200; e,m=codecs.encode_with_policy(d,'structured_json','exact',profile='DENSITY'); assert m['codec']=='openzl' and codecs.decode_with_meta(e,m)==d; print('openzl ok', m['ratio'])" 
       - name: Server smoke (dev mode, seeded)
         run: |
           MCA_X_DEV_MODE=1 python -m mca_x --db /tmp/smoke.db serve --port 18765 --seed &

@@ -162,3 +162,63 @@ evidence. Structural checks: multi-hop traversal from `app_a` 4 nodes;
 causal path `dep_x → vuln_1` found; temporal `as_of` filter respected;
 cross-domain shared entity `dep_x`; contradiction and schema-rejection
 probes pass; provenance completeness 1.000.
+
+## MXMF benchmark (v0.4.0) — real corpus
+
+Reproduce: `python3 -m mca_x.mxmf.benchmark`. Real data: MCA-X's own
+documentation corpus (12 docs, 63483 bytes;
+records-JSON payload 26283 bytes; 59
+embedding chunks, hashing embeddings of real doc text — lexical, so
+absolute recall would move with a trained model; method and ratios are
+the point). Measured 2026-12-25, dev VM, Python 3.12, peak RSS
+48.0 MB.
+
+Codecs on records-JSON payload (lossless, byte-exact round-trip):
+
+| Codec | Ratio | Encode ms | Decode ms | Exact |
+|---|---|---|---|---|
+| bz2 | 2.669 | 3.452 | 1.539 | True |
+| delta | 2.039 | 4.115 | 3.412 | True |
+| gzip | 2.517 | 1.184 | 0.133 | True |
+| identity | 1.0 | 0.0 | 0.0 | True |
+| lzma | 2.628 | 9.526 | 0.872 | True |
+| openzl | unavailable in base env (optional extra) | | | |
+| structured-json | 2.517 | 1.659 | 0.462 | True |
+| zlib | 2.519 | 1.195 | 0.141 | True |
+| zstd | 2.426 | 6.424 | 5.017 | True |
+
+Honest readings: structured-json ≈ zlib here because record *content*
+dominates the payload; its columnar transform wins only where key/enum
+repetition dominates. lzma/bz2 win ratio at encode-time cost. zstd via
+system binary pays subprocess overhead (python extra is faster). OpenZL
+verified separately in a venv (wheel 0.3.0, ratio 2.44 on
+BENCHMARKS.md, exact round-trip); absent in base env, reported
+unavailable, never faked.
+
+Vector derivatives (TurboQuant-style, canonical vectors preserved):
+
+| Profile | Recall@10 vs full | RMSE | Ratio |
+|---|---|---|---|
+| full | 1.0 | 0.0 | 1.0 |
+| high | 0.9966 | 0.001034 | 4.0 |
+| balanced | 0.9153 | 0.016867 | 8.0 |
+| density | 0.8 | 0.035864 | 10.667 |
+| archival | 0.5814 | 0.085288 | 16.0 |
+
+Deployment profiles (12 doc objects, selective retrieval, integrity
+verified for all):
+
+| Profile | Ratio | Retrieval p50 ms | CMD objects/MB | Tiers |
+|---|---|---|---|---|
+| RESPONSIVENESS | 1.9517 | 0.289 | 368.99 | {'T1': 12} |
+| BALANCED | 1.9517 | 0.289 | 368.99 | {'T1': 12} |
+| DENSITY | 2.0214 | 0.511 | 382.17 | {'T2': 12} |
+| LOW-POWER-EDGE | 1.9517 | 0.299 | 368.99 | {'T1': 12} |
+| ARCHIVAL | 2.0214 | 0.504 | 382.17 | {'T3': 12} |
+
+CMD (Cognitive Memory Density) operational definition:
+verified-retrievable objects × provenance completeness × relationship
+preservation × retrieval coverage / stored MB — a comparative metric
+across profiles, factors measured in [0,1]. KV cache boundary
+(2048×64 float arrays, 4-bit): ratio 8.0 —
+local cache-boundary infrastructure, explicitly not KVTC.
