@@ -6,15 +6,21 @@ model-independent cognitive substrate: the LLM does generative language
 reasoning; MCA-X supplies persistent, typed, structured, evidence-aware,
 cross-domain memory and reasoning orchestration.
 
-**Release v0.8.0 — neural-arith v6 unified mode.** One mode
-collapsing the v3/v4/v5 codec frontiers as far as measured
-physics allows: accelerated optimal DP + matched-literal trees +
-binary rANS entropy, default neural mode, v1-v6 streams
-decodable, bit-exact Python reference. Measured honestly vs
-lzma preset 6: ratio -0.9..-2.2% and decode -27..-28% at
->=64 KB on both corpora, encode parity at 64 KB — triple gate
-NOT passed broadly, ARCHIVAL stays lzma (docs/BENCHMARKS.md,
-docs/NEURAL_CODEC_RESEARCH.md v0.8.0).
+**Release v0.9.0 — neural-arith v7: BWT + SA candidates +
+cheaper decoder; lzma6 is the basement benchmark.** One shared
+SA-IS suffix array per segment feeds a BWT+MTF/RLE snapshot-CDF
+rANS path and an SA-candidate DP token-symbol rANS path, with a
+sampled longest-match screen skipping the LZ DP when BWT is
+predicted to win. Measured vs the lzma6 basement (median-5,
+exact-verified): encode soars 2.6-4.4x at >=64 KB both corpora;
+ratio soars on SciFact (+2.5% 64 KB, +4.0% 256 KB, +6.4% 1 MB,
+beating bz2-9 at 1 MB) and is parity-class on docs (+0.1%
+64 KB, -1.3% 256 KB); decode parity-class at 64 KB
+(1.03-1.08x) and 0.81-0.87x at larger sizes. Parity gate
+passes at 64 KB both corpora; superiority gate (ratio +3%,
+encode 1.5x, decode 1.25x) NOT passed broadly — ARCHIVAL stays
+lzma (docs/BENCHMARKS.md, docs/NEURAL_CODEC_RESEARCH.md
+v0.9.0). v1-v7 streams decodable, bit-exact Python reference.
 
 **Release v0.5.0 — build-out: every unfinished component finished.**
 Neural arithmetic coding implemented (experimental-archival, exact,

@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.9.0 — Neural-arith v7: BWT + SA candidates + cheaper decoder (2026-12-26)
+- lzma preset 6 is now the basement benchmark (Stephen
+  directive): parity gate (all >= lzma6) and superiority gate
+  (ratio >= lzma6+3%, encode >= 1.5x, decode >= 1.25x) in
+  code with explicit margins; ARCHIVAL promotion requires
+  superiority broadly. Comparison tables add lzma9|EXTREME,
+  bz2-9 and zstd-19 ceiling codecs.
+- Unified v7 (format 7, default neural mode): SA-IS suffix
+  array shared per segment; BWT + present-alphabet MTF/RLE +
+  causal snapshot CDF (512-symbol rebuild) + 8-stream rANS +
+  8 LF checkpoints for parallel inverse BWT; SA-neighbor
+  candidates (LCP-bounded) + accelerated optimal DP +
+  symbol-level token grammar with causal CDF correction;
+  sampled mean longest-match screen (<=24) skips LZ DP when
+  BWT predicted to win, else smaller actual payload kept.
+  bwt/lz ablation modes; unified-v6 + v1-v5 legacy decode;
+  bit-exact Python reference; ASAN/UBSAN clean incl. corrupt
+  streams.
+- Measured vs lzma6 basement (BENCHMARKS.md v0.9.0): encode
+  2.6-4.4x at >=64 KB both corpora (soars); SciFact ratio
+  +2.5/+4.0/+6.4% (64 KB/256 KB/1 MB, beats bz2-9 at 1 MB);
+  docs ratio +0.1%/-1.3%; decode 1.03-1.08x at 64 KB,
+  0.81-0.87x larger. Parity gate passes 64 KB both corpora;
+  superiority gate NOT passed broadly — ARCHIVAL stays lzma.
+- Rejected with measurements: per-symbol adaptive CDF tracking
+  (donor churn / winner-take-all), BWT symbol contexts,
+  smaller hybrid segments, prefix-doubling SA construction
+  (docs/NEURAL_CODEC_RESEARCH.md v0.9.0).
+
 ## 0.8.0 — Neural-arith v6 unified mode (2026-12-26)
 - One unified mode collapsing the v3/v4/v5 frontiers as far as
   measured physics allows: v4 grammar + matched-literal adaptive

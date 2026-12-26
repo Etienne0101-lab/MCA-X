@@ -333,3 +333,90 @@ Measured ablations / rejected mechanisms (median-of-5, exact):
   at ~16 MB/s decode; BWT/context-sorting literal segments and
   suffix-array candidate generation remain unimplemented future
   work, not claimed.
+
+## v0.9.0 — BWT literals + SA candidates + cheaper decoder (2026-12-26)
+
+Bar raised by Stephen: "I want lzma-6 to be a basement level
+Benchmark that we soar past." Parity gate (all >= lzma6) and
+superiority gate (ratio +3%, encode 1.5x, decode 1.25x) are in
+code (`codecs.neural_archival_gate`) with explicit margins;
+ARCHIVAL promotion requires superiority broadly. Ceiling
+codecs lzma9|EXTREME, bz2-9, zstd-19 added to the table.
+
+### Research basis
+
+- BWT clusters similar contexts; bzip2 pipeline is BWT -> MTF
+  -> zero-RLE -> Huffman (https://unseel.com/cs/burrows-wheeler-transform,
+  https://flyfishnwa.com/burrows-wheeler-compression-algorithm-guide.html).
+  bzip3 keeps BWT with larger blocks, an LZP/PPM-style prefilter
+  and context-mixing arithmetic coding instead of Huffman
+  (https://geekoven.net/guides-tutorials/how-bzip3-compares-with-bzip2-xz-and-zstd-in-practice/,
+  https://deepwiki.com/iczelia/bzip3/2.3-arithmetic-coder).
+- Longest previous factor from SA+LCP: best previous occurrence
+  is the nearest SA neighbour above/below with SA value < i
+  (https://algorithm.tamnd.com/longest-previous-factor/);
+  Kasai LCP is O(n) (https://learn.oryontechnology.com/en/m08-algoritmos/13-arrays-de-sufijos/).
+- SA-IS (Nong-Zhang-Chan) is linear-time induced sorting over
+  LMS suffixes (https://crvscience.com/wiki/nong-zhang-chan-sa-is,
+  https://algorithm.tamnd.com/sa-is/).
+- Interleaved rANS streams exploit superscalar/SIMD throughput
+  (https://arxiv.org/pdf/1402.3392).
+- Inverse BWT LF walk is cache-miss bound; multiple
+  simultaneous chains / super-alphabet steps cut the cost
+  (https://www.readpipe.org/posts/f15b4314-f08a-42a7-869b-1fcb7f520a54).
+
+### Prototypes and ablations (measured, keep/drop)
+
+1. **BWT ratio path — kept.** Present-alphabet MTF + zero-run
+   symbols. Entropy A/B (ideal bits): causal snapshot CDF
+   (512-symbol rebuild, prior counts 500/(s+2), 3/4 decay)
+   docs64 2.826 / docs256 3.549 / SciFact64 3.073 /
+   SciFact256 3.435 / SciFact1M 3.925. Per-symbol adaptive
+   tracking simulated slightly better but every O(1) decay
+   approximation measured collapsed it: donor-from-largest
+   churns toward uniform (docs64 ratio 1.71), rotation decay
+   is winner-take-all (1.46). Snapshot CDF is also the cheaper
+   decoder. BWT symbol contexts (prev-class 2/3) hurt
+   (-0.6..-1.2%). Direct BWT-byte order-1 CDF was poor
+   (docs256 3.08). Smaller hybrid segments hurt (docs256:
+   whole-block 3.54 vs 64 KB segments 3.04) — segment stays
+   the 1 MiB block.
+2. **SA candidates — kept for LZ path + screening.** SA-IS
+   construction 9.6-11.5 MB/s vs prefix-doubling radix
+   3.8-8.6 MB/s; one SA shared by BWT, LZ candidates and the
+   screen. SA-neighbour candidates (24 each side, LCP-bounded,
+   Pareto, cap 8) + accelerated DP: LZ path ratio docs64
+   2.61 / SciFact64 2.81, decode 25-44 MB/s, but DP encode
+   only 0.8-1.8 MB/s — encoding both paths unconditionally
+   dragged unified encode to ~1.2 MB/s. Sampled mean
+   longest-match screen (every 64 B, threshold 24; text
+   corpora measure 6-12, repetitive classes 889-1016) skips
+   the LZ DP when BWT is predicted to win; otherwise smaller
+   actual payload kept. Unified encode with screen:
+   7.2-8.2 MB/s.
+3. **Cheaper decoder — kept, partial.** Symbol-level grammar
+   (LZ path) and snapshot-CDF symbols (BWT path) replace
+   per-bit adaptive replay: v7 decode 31-33 MB/s at
+   64 KB-1 MB vs v6 unified 18-31 MB/s; 8 LF checkpoints
+   stored in the BWT header make inverse BWT 8 interleaved
+   chains (prototype 44 -> 273 MB/s at docs256 for the walk
+   alone; symbol decode dominates end-to-end). 8-stream
+   unrolled symbol decode + finer coarse CDF table: SciFact
+   decode ~30 -> ~34 MB/s in harness runs. Still below lzma6
+   decode at 256 KB+ (0.81-0.87x): ~0.6 symbols/byte at
+   ~55 ns/symbol is the binding constraint.
+
+### Unified v7 verdict
+
+Full tables in BENCHMARKS.md v0.9.0. Encode soars
+(2.6-4.4x lzma6 at >=64 KB, stretch 2x+ met). SciFact ratio
+soars at 256 KB (+4.0%) and 1 MB (+6.4%, beats bz2-9 ratio
+3.922 vs 3.837 with decode 33.2 vs 17.0 MB/s), near-soar at
+64 KB (+2.5%). Docs ratio parity-class (+0.1% 64 KB, -1.3%
+256 KB; bz2-9 2.856/3.602 and lzma9e still ahead there).
+Decode parity-class at 64 KB (1.03-1.08x), below basement
+larger. Parity gate passes at 64 KB both corpora;
+superiority gate not passed broadly — ARCHIVAL stays lzma.
+Next bottleneck: BWT symbol decode cost and docs-corpus
+ratio (LZP-style prefilter before BWT, as in bzip3, is the
+named next lever; not implemented, not claimed).

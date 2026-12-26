@@ -372,7 +372,7 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertIn("by_codec", metrics)
         # existing API unchanged
         status, health = gw.handle("GET", "/api/v1/health", {}, {}, {})
-        self.assertEqual(health["version"], "0.8.0")
+        self.assertEqual(health["version"], "0.9.0")
         prom = gw.prometheus_metrics()
         self.assertIn("mca_x_mxmf_objects", prom)
 

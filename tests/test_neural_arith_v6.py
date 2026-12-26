@@ -52,13 +52,13 @@ class NeuralArithV6Tests(unittest.TestCase):
     def test_legacy_decode_via_registry(self):
         data = DOCS[:16384]
         codec = codecs.get_codec("neural-arith")
-        self.assertEqual(codec.version, "6")
-        # default mode is unified v6
+        self.assertEqual(codec.version, "7")
+        # default mode is unified v7 (v0.9.0)
         encoded, params = codec.encode(data)
-        self.assertEqual(params["format_version"], 6)
+        self.assertEqual(params["format_version"], 7)
         self.assertEqual(codec.decode(encoded), data)
         # legacy streams still decode through the registry
-        for mode in ("optimal", "balanced", "fast",
+        for mode in ("unified-v6", "optimal", "balanced", "fast",
                      "decode-fast", "accel"):
             encoded, _ = codec.encode(data, {"mode": mode})
             self.assertEqual(codec.decode(encoded), data, mode)
@@ -112,7 +112,8 @@ class NeuralArithV6Tests(unittest.TestCase):
              "encode_ms": 100.0, "decode_ms": 5.0},
             {"codec": "lzma6", "ratio": 3.62,
              "encode_ms": 110.0, "decode_ms": 6.0}])
-        self.assertTrue(gate_ok["eligible"])
+        self.assertTrue(gate_ok["parity_eligible"])
+        self.assertFalse(gate_ok["eligible"])  # superiority gate (v0.9.0)
 
     def test_ci_safe_parity_margins(self):
         if not neural_arith6.native_status()["available"]:

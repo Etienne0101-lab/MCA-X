@@ -161,3 +161,10 @@ unchanged.
   margins; ASAN/UBSAN clean incl. corrupt-stream decode (slot
   guard). Full suite 213 tests (207 pass locally, 6 Postgres
   CI-gated skips).
+- v0.9.0 neural-arith v7 unified: exact round-trips all modes
+  (edge cases incl. random/all-bytes/docs), Python<->native
+  byte identity, v1-v6 legacy decode via registry, corruption/
+  truncation/bad-version refusal, parallel=serial (1.5 MB),
+  screening/path-choice, gate tiers (parity vs superiority),
+  CI-safe encode-superiority floor; ASAN/UBSAN clean incl.
+  200-flip corrupt sweep per mode (docs64/SciFact256).

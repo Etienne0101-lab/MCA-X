@@ -1,7 +1,7 @@
 # GitHub Actions CI. NOTE: copy this file to .github/workflows/mca-x-ci.yml
 # in the repo (the connector used to push cannot write .github/workflows/).
-# Stephen: re-paste this updated file ONCE for v0.8.0 (test + docker +
-# postgres/MXMF + android-build jobs; native v6 unified tests included;
+# Stephen: re-paste this updated file ONCE for v0.9.0 (test + docker +
+# postgres/MXMF + android-build jobs; native v7 unified tests included;
 # GPU compose rendering validated,
 # GPU execution itself needs your GPU host).
 name: MCA-X CI
@@ -163,9 +163,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build native neural-arith v2+v3+v4+v5 accelerator (portable baseline)
+      - name: Build native neural-arith v2-v7 accelerator (portable baseline)
         run: python scripts/build_native.py
       - name: Native/reference byte-identity + parity tests
-        run: python -m unittest tests.test_neural_arith_v2 tests.test_neural_arith_v3 tests.test_neural_arith_v45 -v
+        run: python -m unittest tests.test_neural_arith_v2 tests.test_neural_arith_v3 tests.test_neural_arith_v45 tests.test_neural_arith_v6 tests.test_neural_arith_v7 -v
       - name: Codec benchmark vs lzma (parity report)
         run: python -m mca_x.mxmf.benchmark --codec-parity

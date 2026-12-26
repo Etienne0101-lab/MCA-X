@@ -52,7 +52,7 @@ class NeuralArithV3Tests(unittest.TestCase):
     def test_v1_v2_legacy_decode_via_registry(self):
         data = b"legacy neural stream, exact lossless. " * 30
         codec = codecs.REGISTRY["neural-arith"]
-        self.assertEqual(codec.version, "6")
+        self.assertEqual(codec.version, "7")
         encoded_v1, _ = neural_arith.encode(data)
         self.assertEqual(codec.decode(encoded_v1), data)
         encoded_v2, _ = neural_arith2.encode_v2(data)
@@ -127,7 +127,8 @@ class NeuralArithV3Tests(unittest.TestCase):
              "encode_ms": 100, "decode_ms": 6},
             {"codec": "lzma6", "ratio": 3.29, "encode_ms": 115,
              "decode_ms": 6.5}])
-        self.assertTrue(gate_ok["eligible"])
+        self.assertTrue(gate_ok["parity_eligible"])
+        self.assertFalse(gate_ok["eligible"])  # superiority gate (v0.9.0)
 
     def test_fast_encode_parity_and_optimal_ratio_ci_safe(self):
         if not neural_arith3.native_status()["available"]:

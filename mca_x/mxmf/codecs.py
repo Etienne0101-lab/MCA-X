@@ -345,42 +345,59 @@ class VectorQuant(Codec):
 
 
 class NeuralArith(Codec):
-    """Neural arithmetic coding v6 unified (v0.8.0) + legacy modes.
+    """Neural arithmetic coding v7 unified (v0.9.0) + legacy modes.
 
-    - unified (default, format v6): v4 grammar + matched-literal
-      adaptive trees, accelerated optimal DP, binary rANS entropy
-      (8 interleaved streams). Closest single mode to lzma6 on
-      ratio+encode+decode simultaneously; measured triple gate
-      still not passed broadly (BENCHMARKS.md v0.8.0), so ARCHIVAL
-      stays lzma and neural-arith is explicit-request only.
-    - optimal (v3), balanced/fast (v4), decode-fast/accel (v5):
-      legacy Pareto modes retained for compatibility/comparison.
+    lzma preset 6 is the basement benchmark (Stephen directive):
+    superiority gate = ratio >= lzma6+3%, encode >= 1.5x lzma6,
+    decode >= 1.25x lzma6. ARCHIVAL promotion requires the
+    superiority gate broadly, not mere parity.
+
+    - unified (default, format v7): one shared SA-IS suffix array
+      per segment feeds a BWT+MTF/RLE snapshot-CDF rANS path and
+      an SA-candidate DP token-symbol rANS path; a sampled
+      longest-match screen (mean <= 24) skips the LZ DP when BWT
+      is predicted to win, otherwise the smaller actual payload
+      is kept. Measured v0.9.0: encode soars past lzma6
+      (~3x), ratio soars on SciFact, docs ratio parity-class,
+      decode parity-class at 64 KB and below lzma6 at larger
+      sizes (BENCHMARKS.md) -- superiority gate not passed
+      broadly, so ARCHIVAL stays lzma, explicit-request only.
+    - bwt / lz: v7 single-path ablation modes.
+    - unified-v6 (format v6), optimal (v3), balanced/fast (v4),
+      decode-fast/accel (v5): legacy Pareto modes retained.
     Native C accelerator with bit-exact pure-Python reference;
-    v1/v2/v3/v4/v5/v6 streams decodable. Exact lossless (SHA-256)."""
-    name = "neural-arith"; version = "6"
+    v1-v7 streams decodable. Exact lossless (SHA-256)."""
+    name = "neural-arith"; version = "7"
     data_types = ("text", "bytes")
-    encode_complexity = ("O(n) tokens; unified encode at/above lzma "
-                         "preset 6 speed at several sizes (measured)")
-    decode_complexity = ("O(n) tokens; unified binary-rANS decode "
-                         "below lzma6, above v4 range-coder decode")
+    encode_complexity = ("O(n) SA-IS + BWT; unified encode ~3x "
+                         "lzma preset 6 speed (measured v0.9.0)")
+    decode_complexity = ("O(n); symbol rANS + checkpoint-parallel "
+                         "inverse BWT, parity-class vs lzma6 at "
+                         "64 KB, below at larger sizes (measured)")
     reconstruction = "decoder + pinned integer model/grammar/block size"
-    limitations = ("unified mode does not pass ratio+encode+decode "
-                   "triple gate vs lzma6 broadly (measured gaps in "
-                   "BENCHMARKS.md); 8 KB inputs pay model warmup; "
-                   "input cap 16 MiB/object; pure-Python fallback "
-                   "identical bytes but slow")
+    limitations = ("superiority gate vs lzma6 basement (ratio+3%, "
+                   "encode 1.5x, decode 1.25x) not passed broadly: "
+                   "docs ratio and large-size decode miss "
+                   "(measured gaps in BENCHMARKS.md); 8 KB inputs "
+                   "pay segment overhead; input cap 16 MiB/object; "
+                   "pure-Python fallback identical bytes but slow")
     compatibility = "experimental-archival"
-    MODES = ("unified", "optimal", "balanced", "fast",
-             "decode-fast", "accel")
+    MODES = ("unified", "bwt", "lz", "unified-v6", "optimal",
+             "balanced", "fast", "decode-fast", "accel")
     def encode(self, data, params=None):
-        from . import neural_arith3, neural_arith4, neural_arith6
+        from . import (neural_arith3, neural_arith4, neural_arith6,
+                       neural_arith7)
         p = params or {}
         mode = p.get("mode", "unified")
         kw = {"parallel": bool(p.get("parallel")),
               "workers": int(p.get("workers", 4)),
               "force_reference": bool(p.get("force_reference"))}
-        if mode == "unified":
-            return neural_arith6.encode_v6(data, mode="unified", **kw)
+        if mode in ("unified", "bwt", "lz"):
+            return neural_arith7.encode_v7(data, mode=mode, **kw)
+        if mode == "unified-v6":
+            encoded, params = neural_arith6.encode_v6(
+                data, mode="unified", **kw)
+            return encoded, {**params, "mode": mode}
         if mode == "optimal":
             return neural_arith3.encode_v3(data, mode="optimal", **kw)
         if mode in ("balanced", "fast"):
@@ -391,8 +408,10 @@ class NeuralArith(Codec):
             f"neural-arith mode must be one of {self.MODES}")
     def decode(self, data, params=None):
         from . import (neural_arith, neural_arith2, neural_arith3,
-                       neural_arith4, neural_arith6)
+                       neural_arith4, neural_arith6, neural_arith7)
         if len(data) > 4 and data[:4] == b"MXNA":
+            if data[4] == 7:
+                return neural_arith7.decode_v7(data, params)
             if data[4] == 6:
                 return neural_arith6.decode_v6(data, params)
             if data[4] == 5:
@@ -407,38 +426,59 @@ class NeuralArith(Codec):
 
 
 def neural_archival_gate(rows: list[dict]) -> dict:
-    """Triple gate for promoting neural-arith to ARCHIVAL default.
-    rows: benchmark dicts with codec/ratio/encode_ms/decode_ms at one
-    size. Eligible only if some neural mode has ratio >= lzma6 AND
-    encode_ms <= lzma6 AND decode_ms <= lzma6 simultaneously.
-    Per-mode Pareto verdicts are reported either way."""
+    """Gate tiers vs the lzma6 basement benchmark.
+
+    rows: benchmark dicts with codec/ratio/encode_ms/decode_ms at
+    one size. Parity gate: ratio/encode/decode all >= lzma6.
+    Superiority gate (Stephen directive, ARCHIVAL promotion
+    requires this broadly): ratio >= lzma6+3%, encode >= 1.5x
+    lzma6 MB/s, decode >= 1.25x lzma6 MB/s. `eligible` reflects
+    superiority; parity is reported separately. Margins vs lzma6
+    are explicit per mode."""
     by = {r["codec"]: r for r in rows}
     lz = by.get("lzma6")
     mode_rows = {name: by[name] for name in (
-        "neural-arith-v6-unified",
+        "neural-arith-v7-unified", "neural-arith-v7-bwt",
+        "neural-arith-v7-lz", "neural-arith-v6-unified",
         "neural-arith-v3-optimal", "neural-arith-v4-balanced",
         "neural-arith-v4-fast", "neural-arith-v5-decode-fast",
         "neural-arith-v5-accel") if name in by}
     if not lz or not mode_rows:
-        return {"eligible": False,
+        return {"eligible": False, "parity_eligible": False,
+                "superiority_eligible": False,
                 "reason": "missing neural-arith/lzma6 rows"}
     modes = {}
-    eligible = False
+    parity_eligible = False
+    superiority_eligible = False
     for name, na in mode_rows.items():
+        ratio_margin = na["ratio"] / lz["ratio"] - 1.0
+        encode_mult = (lz["encode_ms"] / na["encode_ms"]
+                       if na["encode_ms"] > 0 else float("inf"))
+        decode_mult = (lz.get("decode_ms", float("inf")) /
+                       na.get("decode_ms", float("inf")))
         ratio_pass = na["ratio"] >= lz["ratio"]
         encode_pass = na["encode_ms"] <= lz["encode_ms"]
         decode_pass = na.get("decode_ms", float("inf")) <= lz.get(
             "decode_ms", float("inf"))
-        triple = ratio_pass and encode_pass and decode_pass
-        eligible = eligible or triple
+        parity = ratio_pass and encode_pass and decode_pass
+        superiority = (ratio_margin >= 0.03 and encode_mult >= 1.5
+                       and decode_mult >= 1.25)
+        parity_eligible = parity_eligible or parity
+        superiority_eligible = superiority_eligible or superiority
         modes[name] = {
             "ratio": na["ratio"], "encode_ms": na["encode_ms"],
             "decode_ms": na.get("decode_ms"),
+            "ratio_margin_pct": round(ratio_margin * 100, 2),
+            "encode_mult_vs_lzma6": round(encode_mult, 3),
+            "decode_mult_vs_lzma6": round(decode_mult, 3),
             "ratio_pass": ratio_pass, "encode_pass": encode_pass,
-            "decode_pass": decode_pass, "triple_pass": triple}
-    best = mode_rows.get("neural-arith-v6-unified") or next(
+            "decode_pass": decode_pass, "triple_pass": parity,
+            "parity_pass": parity, "superiority_pass": superiority}
+    best = mode_rows.get("neural-arith-v7-unified") or next(
         iter(mode_rows.values()))
-    return {"eligible": eligible,
+    return {"eligible": superiority_eligible,
+            "parity_eligible": parity_eligible,
+            "superiority_eligible": superiority_eligible,
             "ratio_neural": best["ratio"], "ratio_lzma6": lz["ratio"],
             "encode_ms_neural": best["encode_ms"],
             "encode_ms_lzma6": lz["encode_ms"],
@@ -446,10 +486,12 @@ def neural_archival_gate(rows: list[dict]) -> dict:
             "ratio_pass": best["ratio"] >= lz["ratio"],
             "encode_pass": best["encode_ms"] <= lz["encode_ms"],
             "modes": modes,
-            "reason": ("triple gate passed" if eligible else
-                       "triple gate not passed by any mode; ARCHIVAL "
-                       "stays lzma, neural-arith explicit-request only "
-                       "(Pareto modes)")}
+            "reason": ("superiority gate passed vs lzma6 basement"
+                       if superiority_eligible else
+                       "superiority gate not passed by any mode; "
+                       "ARCHIVAL stays lzma, neural-arith "
+                       "explicit-request only (parity_eligible="
+                       f"{parity_eligible})")}
 
 
 REGISTRY = {c.name: c for c in

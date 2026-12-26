@@ -568,3 +568,116 @@ ratio beats everything here (BWT) at far slower decode.
 ARCHIVAL stays lzma; unified is default neural mode,
 explicit-request only. Ablations/rejected mechanisms:
 docs/NEURAL_CODEC_RESEARCH.md v0.8.0.
+
+## v0.9.0 neural-arith v7 vs lzma6 basement (2026-12-26, dev VM)
+
+lzma preset 6 is the basement benchmark (Stephen directive), not
+the target. Parity gate: ratio/encode/decode all >= lzma6.
+Superiority gate: ratio >= lzma6+3%, encode >= 1.5x lzma6 MB/s,
+decode >= 1.25x lzma6 MB/s; ARCHIVAL promotion requires
+superiority broadly. Ceiling codecs lzma9|EXTREME, bz2-9 and
+zstd-19 (CLI; small-size decode includes subprocess overhead)
+are shown so soaring past the basement is contextualized.
+Median-5 + warmup, single-thread, exact-verified, same harness
+(`python3 -m mca_x.mxmf.benchmark --codec-parity`; SciFact via
+`MCA_X_BENCH_CORPUS`). Native mxna-5.0, peak RSS
+129.8 MB docs / 145.4 MB SciFact.
+
+Docs corpus (repo docs+code+tests distinct, 946199 B;
+1 MB row skipped, not padded):
+
+| Size | Codec | Ratio | Enc MB/s | Dec MB/s |
+|---|---|---:|---:|---:|
+| 8 KB | neural-arith-v7-unified | 2.074 | 7.2 | 37.09 |
+| 8 KB | neural-arith-v7-bwt | 2.074 | 7.36 | 41.08 |
+| 8 KB | neural-arith-v7-lz | 1.82 | 3.2 | 24.18 |
+| 8 KB | neural-arith-v6-unified | 2.028 | 3.97 | 16.53 |
+| 8 KB | lzma6 | 2.09 | 3.25 | 27.18 |
+| 8 KB | lzma1 | 2.042 | 8.44 | 26.64 |
+| 8 KB | lzma9e | 2.083 | 0.16 | 22.89 |
+| 8 KB | bz2-9 | 2.106 | 4.73 | 15.88 |
+| 8 KB | zstd19-cli | 2.116 | 0.11 | 3.39 |
+| 64 KB | neural-arith-v7-unified | 2.803 | 7.31 | 30.92 |
+| 64 KB | neural-arith-v7-bwt | 2.803 | 7.78 | 31.84 |
+| 64 KB | neural-arith-v7-lz | 2.61 | 1.76 | 24.78 |
+| 64 KB | neural-arith-v6-unified | 2.76 | 3.1 | 17.89 |
+| 64 KB | lzma6 | 2.8 | 2.81 | 28.57 |
+| 64 KB | lzma1 | 2.647 | 9.45 | 28.03 |
+| 64 KB | lzma9e | 2.796 | 0.87 | 28.37 |
+| 64 KB | bz2-9 | 2.856 | 8.32 | 18.54 |
+| 64 KB | zstd19-cli | 2.689 | 0.61 | 23.5 |
+| 256 KB | neural-arith-v7-unified | 3.54 | 8.16 | 32.84 |
+| 256 KB | neural-arith-v7-bwt | 3.54 | 8.15 | 32.92 |
+| 256 KB | neural-arith-v7-lz | 3.363 | 1.33 | 36.03 |
+| 256 KB | neural-arith-v6-unified | 3.518 | 2.17 | 27.0 |
+| 256 KB | lzma6 | 3.586 | 2.49 | 38.61 |
+| 256 KB | lzma1 | 3.283 | 11.07 | 36.34 |
+| 256 KB | lzma9e | 3.583 | 1.58 | 37.75 |
+| 256 KB | bz2-9 | 3.602 | 9.27 | 20.43 |
+| 256 KB | zstd19-cli | 3.48 | 1.29 | 23.92 |
+| 1024 KB | skipped (corpus 946199 B) | | | |
+
+SciFact text (7783563 B, fetched at eval time):
+
+| Size | Codec | Ratio | Enc MB/s | Dec MB/s |
+|---|---|---:|---:|---:|
+| 8 KB | neural-arith-v7-unified | 2.434 | 7.92 | 41.51 |
+| 8 KB | neural-arith-v7-bwt | 2.434 | 8.28 | 51.55 |
+| 8 KB | neural-arith-v7-lz | 2.136 | 2.59 | 32.65 |
+| 8 KB | neural-arith-v6-unified | 2.381 | 4.27 | 18.97 |
+| 8 KB | lzma6 | 2.453 | 2.86 | 35.25 |
+| 8 KB | lzma1 | 2.365 | 9.22 | 33.74 |
+| 8 KB | lzma9e | 2.45 | 0.14 | 35.19 |
+| 8 KB | bz2-9 | 2.5 | 5.09 | 17.93 |
+| 8 KB | zstd19-cli | 2.508 | 0.12 | 3.81 |
+| 64 KB | neural-arith-v7-unified | 3.045 | 7.95 | 32.24 |
+| 64 KB | neural-arith-v7-bwt | 3.045 | 8.03 | 32.64 |
+| 64 KB | neural-arith-v7-lz | 2.807 | 1.46 | 30.72 |
+| 64 KB | neural-arith-v6-unified | 2.944 | 2.85 | 23.2 |
+| 64 KB | lzma6 | 2.97 | 2.7 | 31.5 |
+| 64 KB | lzma1 | 2.768 | 9.86 | 30.44 |
+| 64 KB | lzma9e | 2.963 | 0.89 | 29.57 |
+| 64 KB | bz2-9 | 3.096 | 8.22 | 19.52 |
+| 64 KB | zstd19-cli | 2.928 | 0.61 | 23.11 |
+| 256 KB | neural-arith-v7-unified | 3.426 | 7.72 | 32.3 |
+| 256 KB | neural-arith-v7-bwt | 3.426 | 7.88 | 31.99 |
+| 256 KB | neural-arith-v7-lz | 3.147 | 0.97 | 36.23 |
+| 256 KB | neural-arith-v6-unified | 3.258 | 1.85 | 26.55 |
+| 256 KB | lzma6 | 3.295 | 2.24 | 37.17 |
+| 256 KB | lzma1 | 2.949 | 9.4 | 33.76 |
+| 256 KB | lzma9e | 3.29 | 1.52 | 35.65 |
+| 256 KB | bz2-9 | 3.482 | 8.43 | 18.75 |
+| 256 KB | zstd19-cli | 3.238 | 1.24 | 78.03 |
+| 1 MB | neural-arith-v7-unified | 3.922 | 7.41 | 33.2 |
+| 1 MB | neural-arith-v7-bwt | 3.922 | 7.35 | 33.8 |
+| 1 MB | neural-arith-v7-lz | 3.503 | 0.77 | 44.11 |
+| 1 MB | neural-arith-v6-unified | 3.605 | 1.17 | 30.65 |
+| 1 MB | lzma6 | 3.687 | 1.67 | 41.25 |
+| 1 MB | lzma1 | 3.111 | 9.18 | 35.72 |
+| 1 MB | lzma9e | 3.684 | 1.68 | 42.14 |
+| 1 MB | bz2-9 | 3.837 | 8.39 | 16.97 |
+| 1 MB | zstd19-cli | 3.625 | 1.79 | 196.14 |
+
+Unified v7 margins vs lzma6 basement:
+
+| Corpus/size | Ratio margin | Encode | Decode | Parity | Superiority |
+|---|---:|---:|---:|---|---|
+| docs 8 KB | -0.8% | 2.21x | 1.36x | no | no |
+| docs 64 KB | +0.1% | 2.60x | 1.08x | **yes** | no |
+| docs 256 KB | -1.3% | 3.28x | 0.85x | no | no |
+| SciFact 8 KB | -0.8% | 2.79x | 1.15x | no | no |
+| SciFact 64 KB | +2.5% | 2.95x | 1.03x | **yes** | no |
+| SciFact 256 KB | +4.0% | 3.45x | 0.87x | no | no |
+| SciFact 1 MB | +6.4% | 4.44x | 0.81x | no | no |
+
+Verdict: encode soars past the basement everywhere (stretch
+2x+ met); SciFact ratio soars at 256 KB/1 MB (+3% met, beats
+bz2-9 ratio at 1 MB with ~2x bz2 decode) and nearly at 64 KB;
+docs ratio is parity-class only (bz2-9/lzma9e still ahead);
+decode is parity-class at 64 KB and below lzma6 at larger
+sizes (lzma decode scales up with size; BWT symbol decode is
+the binding constraint). Parity gate passes at 64 KB on both
+corpora — first single mode to do so — superiority gate does
+not pass broadly, so ARCHIVAL stays lzma and neural-arith
+remains explicit-request only. No soaring claim beyond the
+measured rows above.

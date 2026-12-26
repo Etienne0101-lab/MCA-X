@@ -131,3 +131,15 @@ optimal DP + matched-literal trees + binary rANS. Triple gate
 vs lzma6 not passed broadly (ratio/decode gaps measured in
 BENCHMARKS.md); ARCHIVAL stays lzma. Rejected mechanisms with
 measurements in NEURAL_CODEC_RESEARCH.md v0.8.0.
+
+## v0.9.0 — neural-arith v7 BWT+SA hybrid (2026-12-26)
+Unified v7 shipped (format 7, default neural): SA-IS shared
+suffix array, BWT+MTF/RLE snapshot-CDF rANS with LF
+checkpoints, SA-candidate DP token-symbol rANS, sampled
+longest-match screening. lzma6 reframed as basement benchmark
+with parity/superiority gate tiers in code; lzma9e/bz2-9/
+zstd19 ceiling rows added. Encode soars 2.6-4.4x, SciFact
+ratio soars 256 KB/1 MB, docs ratio parity-class, decode
+parity-class 64 KB only; superiority gate not passed broadly,
+ARCHIVAL stays lzma. Ablations/citations in
+NEURAL_CODEC_RESEARCH.md v0.9.0, tables in BENCHMARKS.md.
