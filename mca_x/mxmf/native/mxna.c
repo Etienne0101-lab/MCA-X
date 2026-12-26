@@ -175,7 +175,7 @@ static inline void adapt_update(Model*m,int list,uint16_t*tab,int idx,int bit,in
 
 /* literal byte: predict/update per bit; encode or decode via callbacks inlined by mode */
 typedef struct { int pos,kind,len,off,rep,state,prevb,prev_match,byte,expected; } Tok;
-typedef struct { Model*m; RCEnc*enc; RCDec*dec; int track_cost; int lit_cost; int rate3; int skip_mask; int lit_mode; int frozen; int cur_pos; Tok*cap_toks; int cap_n; int cap_cap; int dp_tries; int dp_skip; } Coder;
+typedef struct { Model*m; RCEnc*enc; RCDec*dec; int track_cost; int lit_cost; int rate3; int skip_mask; int lit_mode; int frozen; int cur_pos; Tok*cap_toks; int cap_n; int cap_cap; int dp_tries; int dp_skip; uint32_t*bits6; int nbits6; int bits6_cap; int lit_shift6; int rate6; int matched_always6; int streams6; int litmix6; int lit_shift2_6; int cand_cap6; int dp_len_cap6; int minlen6; int treebits6; int insert_step6; } Coder;
 
 /* ---- bit prices (1/256 bit), integer-only, identical in Python ----
    price(p1,bit) = 256*(12 - log2(q)), q = bit?p1:4096-p1, with log2
@@ -294,7 +294,7 @@ int mxna_encode_block(const uint8_t*in,int n,uint8_t*out,int out_cap){
   Model*m=model_acquire(); if(!m) return -1;
   RCEnc enc; enc.low=0; enc.range=0xFFFFFFFFu; enc.out=out; enc.cap=(size_t)out_cap; enc.len=0; enc.cache=0; enc.cache_size=1;
   Coder c; c.m=m; c.enc=&enc; c.dec=NULL; c.track_cost=0; c.lit_cost=0; c.rate3=4; c.skip_mask=0; c.lit_mode=0; c.frozen=0; c.cur_pos=0;
-  c.cap_toks=NULL; c.cap_n=0; c.cap_cap=0; c.dp_tries=256; c.dp_skip=0;
+  c.cap_toks=NULL; c.cap_n=0; c.cap_cap=0; c.bits6=NULL; c.nbits6=0; c.bits6_cap=0; c.lit_shift6=4; c.rate6=5; c.matched_always6=0; c.streams6=8; c.litmix6=0; c.lit_shift2_6=0; c.cand_cap6=0; c.dp_len_cap6=0; c.minlen6=0; c.treebits6=3; c.insert_step6=1; c.dp_tries=256; c.dp_skip=0;
   int32_t *head=(int32_t*)malloc(HSIZE*4);
   int32_t *chain=(int32_t*)malloc((size_t)(n>0?n:1)*4);
   if(!head||!chain){ free(head); free(chain); model_free(m); return -1; }
@@ -381,7 +381,7 @@ int mxna_decode_block(const uint8_t*in,int in_len,uint8_t*out,int out_len){
   Model*m=model_acquire(); if(!m) return -1;
   RCDec dec; rc_dec_init(&dec,in,(size_t)in_len);
   Coder c; c.m=m; c.enc=NULL; c.dec=&dec; c.track_cost=0; c.lit_cost=0; c.rate3=4; c.skip_mask=0; c.lit_mode=0; c.frozen=0; c.cur_pos=0;
-  c.cap_toks=NULL; c.cap_n=0; c.cap_cap=0; c.dp_tries=256; c.dp_skip=0;
+  c.cap_toks=NULL; c.cap_n=0; c.cap_cap=0; c.bits6=NULL; c.nbits6=0; c.bits6_cap=0; c.lit_shift6=4; c.rate6=5; c.matched_always6=0; c.streams6=8; c.litmix6=0; c.lit_shift2_6=0; c.cand_cap6=0; c.dp_len_cap6=0; c.minlen6=0; c.treebits6=3; c.insert_step6=1; c.dp_tries=256; c.dp_skip=0;
   int pos=0;
   while(pos<out_len){
     int fctx=((m->prevb[0]&0xF0)<<4)|(m->prev_match<<3)|(pos&7);
@@ -419,7 +419,7 @@ int mxna_decode_block(const uint8_t*in,int in_len,uint8_t*out,int out_len){
   return 0;
 }
 
-const char* mxna_version(void){ return "mxna-3.0"; }
+const char* mxna_version(void){ return "mxna-4.0"; }
 
 
 /* ================= neural-arith v3: optimal parser =================
@@ -530,7 +530,9 @@ static int code_offset3(Coder*c,int len,int off_in){
     int high=0;
     for(int i=nbits-1;i>=4;i--){
       int bit;
-      if(c->enc){ bit=(extra>>i)&1; if(!c->cap_toks) rc_encode(c->enc,bit,2048); }
+      if(c->enc){ bit=(extra>>i)&1;
+        if(c->lit_mode==6||c->lit_mode==8){ if(c->nbits6<c->bits6_cap) c->bits6[c->nbits6++]=(uint32_t)((2048<<12)|(bit?2048:0)); }
+        else if(!c->cap_toks) rc_encode(c->enc,bit,2048); }
       else bit=rc_decode(c->dec,2048);
       high=(high<<1)|bit;
     }
@@ -619,7 +621,7 @@ static int emit_token3(Coder*c,const uint8_t*in,int pos,int kind,int len,
 /* --- match finding --- */
 typedef struct {
   int32_t *head4,*chain4,*head6,*chain6;
-  const uint8_t*in; int n;
+  const uint8_t*in; int n; int mask4; int mask6;
 } Finder;
 static uint32_t hash4_at(const uint8_t*in,int pos){
   uint32_t key; memcpy(&key,in+pos,4); return h32(key)&(HSIZE-1);
@@ -634,8 +636,8 @@ static uint32_t hash6_at(const uint8_t*in,int pos){
   return h32((uint32_t)(key^(key>>32)))&((1<<18)-1);
 }
 static void finder_insert(Finder*f,int pos){
-  if(pos+4<=f->n){ int h=(int)hash4_at(f->in,pos); f->chain4[pos]=f->head4[h]; f->head4[h]=pos; }
-  if(pos+6<=f->n){ int h=(int)hash6_at(f->in,pos); f->chain6[pos]=f->head6[h]; f->head6[h]=pos; }
+  if(pos+4<=f->n){ int h=(int)(hash4_at(f->in,pos)&(uint32_t)f->mask4); f->chain4[pos]=f->head4[h]; f->head4[h]=pos; }
+  if(pos+6<=f->n){ int h=(int)(hash6_at(f->in,pos)&(uint32_t)f->mask6); f->chain6[pos]=f->head6[h]; f->head6[h]=pos; }
 }
 static int match_len_fast(const uint8_t*buf,int n,int cand,int pos,int maxlen){
   int l=0;
@@ -658,6 +660,7 @@ static int match_len_fast(const uint8_t*buf,int n,int cand,int pos,int maxlen){
 typedef struct { int off; int len; int rep; } Cand; /* rep -1 new, 0..3 rep */
 /* Pareto candidates at pos: reps first, then hash6 chain, then
    hash4 chain. Incremental dominance insertion, cap maxout. */
+static int g_breaks=1;
 static int find_candidates(Finder*f,int pos,const int reps[4],int maxlen,
                            int tries6,Cand*out,int maxout){
   const uint8_t*in=f->in; int n=f->n;
@@ -672,15 +675,15 @@ static int find_candidates(Finder*f,int pos,const int reps[4],int maxlen,
   int rep_count=w;
   int best_new_len=0;
   if(pos+6<=n && maxlen>=6){
-    int cand=f->head6[hash6_at(in,pos)]; int tries=0;
+    int cand=f->head6[hash6_at(in,pos)&(uint32_t)f->mask6]; int tries=0;
     uint64_t kp=load6(in,pos);
     while(cand>=0 && tries<tries6 && pos-cand<=WINDOW){
       if(best_new_len>=maxlen) break;
-      if(tries>=16 && best_new_len>=24) break;
-      if(tries>=32 && best_new_len>=8) break;
-      if(tries>=48 && best_new_len>=12) break;
-      if(tries>=64 && best_new_len>=6) break;
-      if(tries>=128) break;
+      if(g_breaks && tries>=16 && best_new_len>=24) break;
+      if(g_breaks && tries>=32 && best_new_len>=8) break;
+      if(g_breaks && tries>=48 && best_new_len>=12) break;
+      if(g_breaks && tries>=64 && best_new_len>=6) break;
+      if(g_breaks && tries>=128) break;
       if(load6(in,cand)==kp &&
          (best_new_len<6 || in[cand+best_new_len]==in[pos+best_new_len])){
         int l=6+match_len_fast(in,n,cand+6,pos+6,maxlen-6);
@@ -701,10 +704,10 @@ static int find_candidates(Finder*f,int pos,const int reps[4],int maxlen,
     }
   }
   if(pos+4<=n && maxlen>=4){
-    int cand=f->head4[hash4_at(in,pos)]; int tries=0;
+    int cand=f->head4[hash4_at(in,pos)&(uint32_t)f->mask4]; int tries=0;
     while(cand>=0 && tries<16 && pos-cand<=WINDOW){
       if(best_new_len>=maxlen) break;
-      if(tries>=16 && best_new_len>=24) break;
+      if(g_breaks && tries>=16 && best_new_len>=24) break;
       uint32_t ka,kb; memcpy(&ka,in+cand,4); memcpy(&kb,in+pos,4);
       if(ka==kb && (best_new_len<4 || in[cand+best_new_len]==in[pos+best_new_len])){
         int l=4+match_len_fast(in,n,cand+4,pos+4,maxlen-4);
@@ -801,7 +804,7 @@ static int encode_segment_optimal(Coder*c,Finder*f,int seg_start,int seg_len,
     free(snap);free(cost);free(back_off);free(back_len);free(back_kind);
     free(back_rep);free(reps_at);free(state_at);free(tokens); return -1;
   }
-  snap_take(snap,m,lit_price,c->lit_mode==4);
+  snap_take(snap,m,lit_price,c->lit_mode>=4);
   const int32_t INF=1<<30;
   for(int i=0;i<=seg_len;i++){ cost[i]=INF; back_kind[i]=0; back_len[i]=1; back_off[i]=0; back_rep[i]=-1; }
   cost[0]=0; int skip_until=0;
@@ -809,7 +812,7 @@ static int encode_segment_optimal(Coder*c,Finder*f,int seg_start,int seg_len,
   state_at[0]=(int8_t)m->state3;
   for(int i=0;i<seg_len;i++){
     int pos=seg_start+i;
-    if(cost[i]>=INF){ finder_insert(f,pos); continue; }
+    if(cost[i]>=INF){ if(!c->insert_step6||pos%c->insert_step6==0) finder_insert(f,pos); continue; }
     int reps[4]; for(int r=0;r<4;r++) reps[r]=reps_at[i][r];
     int state=state_at[i];
     int prevb=pos>0?in[pos-1]:0;
@@ -827,7 +830,7 @@ static int encode_segment_optimal(Coder*c,Finder*f,int seg_start,int seg_len,
     }
     int maxlen=n-pos; if(maxlen>MAX_MATCH) maxlen=MAX_MATCH;
     if(maxlen>seg_len-i) maxlen=seg_len-i;
-    Cand cands[16];
+    Cand cands[64];
     int ncand;
     if(c->dp_skip>0 && i<skip_until){
       ncand=0;
@@ -839,7 +842,7 @@ static int encode_segment_optimal(Coder*c,Finder*f,int seg_start,int seg_len,
         }
       }
     } else {
-      ncand=find_candidates(f,pos,reps,maxlen,c->dp_tries,cands,16);
+      ncand=find_candidates(f,pos,reps,maxlen,c->dp_tries,cands,c->cand_cap6?c->cand_cap6:16);
       if(c->dp_skip>0){
         int bl=0;
         for(int ci=0;ci<ncand;ci++) if(cands[ci].len>bl) bl=cands[ci].len;
@@ -848,13 +851,25 @@ static int encode_segment_optimal(Coder*c,Finder*f,int seg_start,int seg_len,
     }
     for(int ci=0;ci<ncand;ci++){
       Cand *cd=&cands[ci];
-      int minlen = cd->rep>=0?2:4;
+      int minlen = cd->rep>=0?2:(c->minlen6?c->minlen6:4);
       if(cd->len<minlen) continue;
       int kind = cd->rep>=0?2:1;
-      int lim = cd->len<V3_DP_LEN_CAP?cd->len:V3_DP_LEN_CAP;
+      int lcap=c->dp_len_cap6?c->dp_len_cap6:V3_DP_LEN_CAP;
+      int lim = cd->len<lcap?cd->len:lcap;
       int off_price[4]={0,0,0,0};
-      if(kind==1) for(int lc=0;lc<4;lc++)
-        off_price[lc]=price_offset3(snap,lc==0?2:(lc==1?3:(lc==2?4:5)),cd->off);
+      if(kind==1){
+        int d=cd->off-1; int slot=pos_slot_of(d);
+        int extra_price=0;
+        if(slot>=4){
+          int nbits=(slot>>1)-1;
+          int base=((2|(slot&1))<<nbits);
+          int extra=d-base;
+          if(slot>=14) extra_price=(nbits-4)*256+snap->align_price[extra&15];
+          else for(int i=nbits-1;i>=0;i--)
+            extra_price+=snap->extra_price[slot][i][(extra>>i)&1];
+        }
+        for(int lc=0;lc<4;lc++) off_price[lc]=snap->slot_price[lc][slot]+extra_price;
+      }
       int flag_rep_price=snap_flag_price(snap,256+state*4+(pos&3),kind==2);
       int rep_extra=0;
       if(kind==2) rep_extra+=price_tree_d(snap->flag3,288+(pos&3)*8,2,cd->rep,snap->direct);
@@ -878,7 +893,7 @@ static int encode_segment_optimal(Coder*c,Finder*f,int seg_start,int seg_len,
           }
         }
       }
-      if(cd->len>V3_DP_LEN_CAP){
+      if(cd->len>lcap){
         int len=cd->len;
         int tp=match_flag_price+flag_rep_price+rep_extra+
           snap_len_price(snap,len)+
@@ -899,7 +914,7 @@ static int encode_segment_optimal(Coder*c,Finder*f,int seg_start,int seg_len,
         }
       }
     }
-    finder_insert(f,pos);
+    if(!c->insert_step6||pos%c->insert_step6==0) finder_insert(f,pos);
   }
   int ntok=0; int i=seg_len;
   while(i>0){
@@ -912,7 +927,7 @@ static int encode_segment_optimal(Coder*c,Finder*f,int seg_start,int seg_len,
     ntok++; i-=len;
   }
   for(int t=ntok-1;t>=0;t--){
-    if(c->lit_mode==4)
+    if(c->lit_mode>=4)
       emit_token4(c,in,tokens[t].pos,tokens[t].kind,tokens[t].len,
                   tokens[t].off,tokens[t].rep,lit_price);
     else
@@ -930,7 +945,7 @@ static int encode_segment_greedy(Coder*c,Finder*f,int seg_start,int seg_len,
   Model*m=c->m; const uint8_t*in=f->in; int n=f->n;
   PriceSnap *snap=(PriceSnap*)malloc(sizeof(PriceSnap));
   if(!snap) return -1;
-  snap_take(snap,m,lit_price,c->lit_mode==4);
+  snap_take(snap,m,lit_price,c->lit_mode>=4);
   int pos=seg_start; int seg_end=seg_start+seg_len;
   while(pos<seg_end){
     int maxlen=n-pos; if(maxlen>MAX_MATCH) maxlen=MAX_MATCH;
@@ -969,7 +984,7 @@ static int encode_segment_greedy(Coder*c,Finder*f,int seg_start,int seg_len,
       for(int ci=0;ci<nn;ci++) if(nc2[ci].len>nl) nl=nc2[ci].len;
       if(nl>best_len+2){ best_kind=0; best_len=1; }
     }
-    int consumed=(c->lit_mode==4)
+    int consumed=(c->lit_mode>=4)
       ? emit_token4(c,in,pos,best_kind,best_len,best_off,best_rep,lit_price)
       : emit_token3(c,in,pos,best_kind,best_len,best_off,best_rep,lit_price);
     for(int k=0;k<consumed;k++) finder_insert(f,pos+k);
@@ -987,9 +1002,9 @@ int mxna_encode_block_v3(const uint8_t*in,int n,uint8_t*out,int out_cap,
   RCEnc enc; enc.low=0; enc.range=0xFFFFFFFFu; enc.out=out;
   enc.cap=(size_t)out_cap; enc.len=0; enc.cache=0; enc.cache_size=1;
   Coder c; c.m=m; c.enc=&enc; c.dec=NULL; c.track_cost=0; c.lit_cost=0;
-  c.cap_toks=NULL; c.cap_n=0; c.cap_cap=0; c.dp_tries=256; c.dp_skip=0;
+  c.cap_toks=NULL; c.cap_n=0; c.cap_cap=0; c.bits6=NULL; c.nbits6=0; c.bits6_cap=0; c.lit_shift6=4; c.rate6=5; c.matched_always6=0; c.streams6=8; c.litmix6=0; c.lit_shift2_6=0; c.cand_cap6=0; c.dp_len_cap6=0; c.minlen6=0; c.treebits6=3; c.insert_step6=1; c.dp_tries=256; c.dp_skip=0;
   c.rate3=5; c.skip_mask=(1<<4)|(1<<5); c.lit_mode=0; c.frozen=0; c.cur_pos=0;
-  Finder f; f.in=in; f.n=n;
+  Finder f; f.in=in; f.n=n; f.mask4=HSIZE-1; f.mask6=(1<<18)-1;
   f.head4=(int32_t*)malloc(HSIZE*4); f.chain4=(int32_t*)malloc((size_t)(n>0?n:1)*4);
   f.head6=(int32_t*)malloc((1<<18)*4); f.chain6=(int32_t*)malloc((size_t)(n>0?n:1)*4);
   if(!f.head4||!f.chain4||!f.head6||!f.chain6){
@@ -1017,7 +1032,7 @@ int mxna_decode_block_v3(const uint8_t*in,int in_len,uint8_t*out,int out_len){
   Model*m=model_acquire(); if(!m) return -1;
   RCDec dec; rc_dec_init(&dec,in,(size_t)in_len);
   Coder c; c.m=m; c.enc=NULL; c.dec=&dec; c.track_cost=0; c.lit_cost=0;
-  c.cap_toks=NULL; c.cap_n=0; c.cap_cap=0; c.dp_tries=256; c.dp_skip=0;
+  c.cap_toks=NULL; c.cap_n=0; c.cap_cap=0; c.bits6=NULL; c.nbits6=0; c.bits6_cap=0; c.lit_shift6=4; c.rate6=5; c.matched_always6=0; c.streams6=8; c.litmix6=0; c.lit_shift2_6=0; c.cand_cap6=0; c.dp_len_cap6=0; c.minlen6=0; c.treebits6=3; c.insert_step6=1; c.dp_tries=256; c.dp_skip=0;
   c.rate3=5; c.skip_mask=(1<<4)|(1<<5); c.lit_mode=0; c.frozen=0; c.cur_pos=0;
   int pos=0;
   while(pos<out_len){
@@ -1075,11 +1090,15 @@ static inline int rc_dec_bit(RCDec*d,int p1){
 }
 static inline int adapt4(Coder*c,uint16_t*tab,int idx,int bit_in){
   int p=tab[idx]; int bit;
-  if(c->enc){ bit=bit_in; if(!c->cap_toks) rc_encode(c->enc,bit,p); }
+  if(c->enc){ bit=bit_in;
+    if(c->lit_mode==6){ if(c->nbits6<c->bits6_cap) c->bits6[c->nbits6++]=(uint32_t)(((bit?p:4096-p)<<12)|(bit?4096-p:0)); }
+    else if(c->lit_mode==8&&tab!=c->m->lit4){ if(c->nbits6<c->bits6_cap) c->bits6[c->nbits6++]=(uint32_t)(((bit?p:4096-p)<<12)|(bit?4096-p:0)); }
+    else if(c->lit_mode==7&&tab==c->m->lit4){ if(c->nbits6<c->bits6_cap) c->bits6[c->nbits6++]=(uint32_t)((p<<1)|bit); }
+    else if(!c->cap_toks) rc_encode(c->enc,bit,p); }
   else bit=rc_dec_bit(c->dec,p);
   if(c->track_cost && c->enc && tab==c->m->lit4) c->lit_cost+=bit_price(p,bit);
   if(!c->frozen){
-    int np=p+(((bit<<12)-p)>>5);
+    int np=p+(((bit<<12)-p)>>(c->lit_mode>=6?c->rate6:5));
     if(np<32) np=32; else if(np>4064) np=4064;
     tab[idx]=(uint16_t)np;
   }
@@ -1123,7 +1142,9 @@ static int offset4(Coder*c,int len,int off_in){
     int high=0;
     for(int i=nbits-1;i>=4;i--){
       int bit;
-      if(c->enc){ bit=(extra>>i)&1; if(!c->cap_toks) rc_encode(c->enc,bit,2048); }
+      if(c->enc){ bit=(extra>>i)&1;
+        if(c->lit_mode==6||c->lit_mode==8){ if(c->nbits6<c->bits6_cap) c->bits6[c->nbits6++]=(uint32_t)((2048<<12)|(bit?2048:0)); }
+        else if(!c->cap_toks) rc_encode(c->enc,bit,2048); }
       else bit=rc_dec_bit(c->dec,2048);
       high=(high<<1)|bit;
     }
@@ -1144,10 +1165,10 @@ static int offset4(Coder*c,int len,int off_in){
 }
 static int literal4_fast(Coder*c,int byte_in,int expected){
   Model*m=c->m;
-  int ctx=m->prevb[0]>>4;
+  int ctx=(c->lit_mode>=6)?(m->prevb[0]>>c->lit_shift6):(m->prevb[0]>>4);
   int base=ctx*768;
   int node=1,byte=0,mismatch=0;
-  int matched=(m->prev_match && expected>=0);
+  int matched=(expected>=0 && (m->prev_match || (c->lit_mode>=6 && c->matched_always6)));
   for(int nb=0;nb<8;nb++){
     int idx=base+node; int match_bit=0;
     if(matched && !mismatch){
@@ -1190,7 +1211,7 @@ static int emit_token4(Coder*c,const uint8_t*in,int pos,int kind,int len,
       int delta=c->lit_cost-lit_price[eq][cls];
       lit_price[eq][cls]+=delta>=0?(delta>>3):-((-delta)>>3);
     }
-    m->prevb[0]=in[pos]; m->state3=0; m->prev_match=0;
+    m->prevb[1]=prevb; m->prevb[0]=in[pos]; m->state3=0; m->prev_match=0;
     return 1;
   }
   adapt4(c,m->flag3,fctx,1);
@@ -1208,7 +1229,7 @@ static int emit_token4(Coder*c,const uint8_t*in,int pos,int kind,int len,
     m->reps[1]=m->reps[0]; m->reps[0]=off;
     m->state3=1;
   }
-  m->prevb[0]=in[pos+len-1]; m->prev_match=1;
+  m->prevb[1]=len>=2?in[pos+len-2]:m->prevb[0]; m->prevb[0]=in[pos+len-1]; m->prev_match=1;
   return len;
 }
 
@@ -1370,11 +1391,11 @@ int mxna_encode_block_v4(const uint8_t*in,int n,uint8_t*out,int out_cap,
   RCEnc enc; enc.low=0; enc.range=0xFFFFFFFFu; enc.out=out;
   enc.cap=(size_t)out_cap; enc.len=0; enc.cache=0; enc.cache_size=1;
   Coder c; c.m=m; c.enc=&enc; c.dec=NULL; c.track_cost=0; c.lit_cost=0;
-  c.cap_toks=NULL; c.cap_n=0; c.cap_cap=0; c.dp_tries=256; c.dp_skip=0;
+  c.cap_toks=NULL; c.cap_n=0; c.cap_cap=0; c.bits6=NULL; c.nbits6=0; c.bits6_cap=0; c.lit_shift6=4; c.rate6=5; c.matched_always6=0; c.streams6=8; c.litmix6=0; c.lit_shift2_6=0; c.cand_cap6=0; c.dp_len_cap6=0; c.minlen6=0; c.treebits6=3; c.insert_step6=1; c.dp_tries=256; c.dp_skip=0;
   c.rate3=5; c.skip_mask=(1<<4)|(1<<5);
   c.lit_mode=4; c.frozen=0; c.cur_pos=0;
   v4_tables_init(m);
-  Finder f; f.in=in; f.n=n;
+  Finder f; f.in=in; f.n=n; f.mask4=HSIZE-1; f.mask6=(1<<18)-1;
   f.head4=(int32_t*)malloc(HSIZE*4); f.chain4=(int32_t*)malloc((size_t)(n>0?n:1)*4);
   f.head6=(int32_t*)malloc((1<<18)*4); f.chain6=(int32_t*)malloc((size_t)(n>0?n:1)*4);
   if(!f.head4||!f.chain4||!f.head6||!f.chain6){
@@ -1523,7 +1544,7 @@ static int tokenize_block5(const uint8_t*in,int n,int mode,Tok**out_toks,int*out
   enc.cap=0; enc.len=0; enc.cache=0; enc.cache_size=1;
   Coder c; c.m=m; c.enc=&enc; c.dec=NULL; c.track_cost=0; c.lit_cost=0;
   c.rate3=5; c.skip_mask=(1<<4)|(1<<5); c.lit_mode=4;
-  c.frozen=0; c.cur_pos=0; c.dp_tries=256; c.dp_skip=0;
+  c.frozen=0; c.cur_pos=0; c.bits6=NULL; c.nbits6=0; c.bits6_cap=0; c.lit_shift6=4; c.rate6=5; c.matched_always6=0; c.streams6=8; c.litmix6=0; c.lit_shift2_6=0; c.cand_cap6=0; c.dp_len_cap6=0; c.minlen6=0; c.treebits6=3; c.insert_step6=1; c.dp_tries=256; c.dp_skip=0;
   if(mode==2){ c.dp_tries=64; }
   if(mode==3){ c.dp_tries=64; c.dp_skip=24; }
   if(mode==4){ c.dp_tries=32; c.dp_skip=16; }
@@ -1531,7 +1552,7 @@ static int tokenize_block5(const uint8_t*in,int n,int mode,Tok**out_toks,int*out
   if(!toks){ model_free(m); return -1; }
   c.cap_toks=toks; c.cap_n=0; c.cap_cap=n+1;
   v4_tables_init(m);
-  Finder f; f.in=in; f.n=n;
+  Finder f; f.in=in; f.n=n; f.mask4=HSIZE-1; f.mask6=(1<<18)-1;
   f.head4=(int32_t*)malloc(HSIZE*4); f.chain4=(int32_t*)malloc((size_t)(n>0?n:1)*4);
   f.head6=(int32_t*)malloc((1<<18)*4); f.chain6=(int32_t*)malloc((size_t)(n>0?n:1)*4);
   if(!f.head4||!f.chain4||!f.head6||!f.chain6){
@@ -1791,5 +1812,287 @@ int mxna_decode_block_v5(const uint8_t*in,int in_len,uint8_t*out,int out_len,
     seg_index++;
   }
   free(tab);free(prev);free(seg_toks);
+  return pos==out_len?0:-3;
+}
+
+
+/* ================= neural-arith v6: unified =================
+ * One mode collapsing the v3/v4/v5 frontiers as far as measured
+ * physics allows: v4 token grammar + matched-literal adaptive
+ * trees (ratio), accelerated optimal DP (tries 32, dominant-match
+ * finder skip 24, hash6 17-bit/hash4 16-bit tables, cached offset
+ * prices) for encode, and binary rANS entropy (8 interleaved
+ * streams, per-64KiB segment framing) replacing the range coder
+ * for decode. Encoder records (freq,cum) per adaptive bit, then
+ * rANS-encodes in reverse; decoder replays the identical adaptive
+ * model forward. No snapshot bytes, integer-only, bit-exact with
+ * the Python reference. Measured verdict vs lzma6 and rejected
+ * alternatives (symbol grammar, literal-symbol CDF, tree-symbol
+ * rANS, literal mixing): docs/NEURAL_CODEC_RESEARCH.md v0.8.0. */
+#define V6_STREAMS 8
+#define V6_L (1u<<23)
+static void v6_tables_init(Model*m,int lit_shift){
+  for(int i=0;i<1024;i++){ m->flag3[i]=2048; m->len3[i]=2048; }
+  for(int i=0;i<8192;i++) m->off3[i]=2048;
+  int nctx=256>>lit_shift;
+  for(int i=0;i<nctx*768;i++) m->lit4[i]=2048;
+}
+static int v6_flush_segment(Coder*c,uint8_t*out,int out_cap,int*out_len,
+                            int seg_out_len){
+  int nbits=c->nbits6; int NS=c->streams6;
+  /* stream buffers: worst case ~nbits/8+16 bytes each */
+  int bufcap=nbits+64;
+  uint8_t*bufs[V6_STREAMS]; int blens[V6_STREAMS]; uint32_t states[V6_STREAMS];
+  for(int s=0;s<V6_STREAMS;s++){ bufs[s]=(uint8_t*)malloc((size_t)bufcap); blens[s]=0; states[s]=V6_L; }
+  if(!bufs[0]) return -1;
+  for(int s=0;s<NS;s++){
+    uint32_t x=V6_L;
+    int start=nbits-1-((nbits-1-s)&(NS-1));
+    if(nbits==0) start=-1;
+    for(int i=start;i>=0;i-=NS){
+      uint32_t rec=c->bits6[i];
+      uint32_t f=rec>>12;
+      uint32_t cum=rec&4095;
+      uint32_t xmax=((V6_L>>12)<<8)*f;
+      while(x>=xmax){ bufs[s][blens[s]++]=(uint8_t)(x&255); x>>=8; }
+      x=((x/f)<<12)+(x%f)+cum;
+    }
+    states[s]=x;
+    for(int i=0,j=blens[s]-1;i<j;i++,j--){
+      uint8_t t=bufs[s][i]; bufs[s][i]=bufs[s][j]; bufs[s][j]=t;
+    }
+  }
+  int total=8+V6_STREAMS*8;
+  for(int s=0;s<V6_STREAMS;s++) total+=blens[s];
+  if(*out_len+total>out_cap){
+    for(int s=0;s<V6_STREAMS;s++) free(bufs[s]);
+    return -2;
+  }
+  uint8_t*p=out+*out_len;
+  #define PUT32(v) do{ uint32_t _v=(v); p[0]=_v&255;p[1]=(_v>>8)&255;p[2]=(_v>>16)&255;p[3]=(_v>>24)&255;p+=4; }while(0)
+  PUT32((uint32_t)seg_out_len); PUT32((uint32_t)nbits);
+  for(int s=0;s<V6_STREAMS;s++) PUT32((uint32_t)blens[s]);
+  for(int s=0;s<V6_STREAMS;s++) PUT32(states[s]);
+  for(int s=0;s<V6_STREAMS;s++){ memcpy(p,bufs[s],(size_t)blens[s]); p+=blens[s]; free(bufs[s]); }
+  #undef PUT32
+  *out_len+=total;
+  c->nbits6=0;
+  return 0;
+}
+/* mode: 0 greedy, 1 optimal DP, 2 accel DP */
+int mxna_encode_block_v6(const uint8_t*in,int n,uint8_t*out,int out_cap,int mode){
+  init_prices();
+  Model*m=model_acquire(); if(!m) return -1;
+  const int lit_shift=4;
+  const int ent_seg=65536;
+  const int dp_seg=V3_SEG;
+  RCEnc enc; enc.low=0; enc.range=0xFFFFFFFFu; enc.out=NULL;
+  enc.cap=0; enc.len=0; enc.cache=0; enc.cache_size=1;
+  Coder c; memset(&c,0,sizeof(c));
+  c.m=m; c.enc=&enc; c.dec=NULL; c.lit_mode=6; c.rate3=5;
+  c.skip_mask=(1<<4)|(1<<5);
+  c.lit_shift6=lit_shift;
+  c.rate6=5;
+  c.matched_always6=0;
+  c.dp_tries=(mode==2?32:256);
+  c.dp_skip=(mode==2?24:0);
+  c.streams6=8;
+  c.litmix6=0;
+  c.lit_shift2_6=0;
+  c.cand_cap6=0;
+  c.dp_len_cap6=0;
+  c.minlen6=0;
+  g_breaks=1;
+  c.treebits6=3;
+  c.insert_step6=1;
+  c.bits6_cap=ent_seg*10+1024;
+  c.bits6=(uint32_t*)malloc((size_t)c.bits6_cap*4);
+  if(!c.bits6){ model_free(m); return -1; }
+  v6_tables_init(m,lit_shift);
+  Finder f; f.in=in; f.n=n;
+  f.mask4=(1<<16)-1;
+  f.mask6=(1<<17)-1;
+  f.head4=(int32_t*)malloc((size_t)(f.mask4+1)*4); f.chain4=(int32_t*)malloc((size_t)(n>0?n:1)*4);
+  f.head6=(int32_t*)malloc((size_t)(f.mask6+1)*4); f.chain6=(int32_t*)malloc((size_t)(n>0?n:1)*4);
+  if(!f.head4||!f.chain4||!f.head6||!f.chain6){
+    free(f.head4);free(f.chain4);free(f.head6);free(f.chain6);free(c.bits6);
+    model_free(m); return -1;
+  }
+  memset(f.head4,0xFF,(size_t)(f.mask4+1)*4); memset(f.head6,0xFF,(size_t)(f.mask6+1)*4);
+  int lit_price[2][256];
+  for(int e=0;e<2;e++) for(int i=0;i<256;i++) lit_price[e][i]=2048;
+  int out_len=0, rc=0, seg_start=0;
+  for(int start=0;start<n;start+=dp_seg){
+    int seg_len=n-start<dp_seg?n-start:dp_seg;
+    rc = mode==0 ? encode_segment_greedy(&c,&f,start,seg_len,lit_price)
+                 : encode_segment_optimal(&c,&f,start,seg_len,lit_price);
+    if(rc!=0) break;
+    if(start+seg_len-seg_start>=ent_seg || start+seg_len>=n){
+      rc=v6_flush_segment(&c,out,out_cap,&out_len,start+seg_len-seg_start);
+      seg_start=start+seg_len;
+      if(rc!=0) break;
+    }
+  }
+  free(f.head4);free(f.chain4);free(f.head6);free(f.chain6);free(c.bits6);
+  model_free(m);
+  return rc==0?out_len:rc;
+}
+
+int mxna_decode_block_v6(const uint8_t*in,int in_len,uint8_t*out,int out_len){
+  Model*m=model_acquire(); if(!m) return -1;
+  const int lit_shift=4;
+  const int rate=5;
+  const int matched_always=0;
+  const int NS=8;
+  v6_tables_init(m,lit_shift);
+  uint16_t*flag3=m->flag3,*len3=m->len3,*off3=m->off3,*lit4=m->lit4;
+  int pos=0,state3=0,prev_match=0,prevb=0;
+  int reps[4]={0,0,0,0};
+  int ip=0;
+  while(pos<out_len){
+    if(ip+8+V6_STREAMS*8>in_len){ model_free(m); return -3; }
+    #define GET32() ({ uint32_t _v=(uint32_t)in[ip]|((uint32_t)in[ip+1]<<8)|((uint32_t)in[ip+2]<<16)|((uint32_t)in[ip+3]<<24); ip+=4; _v; })
+    int seg_out_len=(int)GET32();
+    int nbits=(int)GET32();
+    int slen[V6_STREAMS]; uint32_t states[V6_STREAMS];
+    for(int s=0;s<V6_STREAMS;s++) slen[s]=(int)GET32();
+    for(int s=0;s<V6_STREAMS;s++) states[s]=GET32();
+    #undef GET32
+    const uint8_t*sptr[V6_STREAMS]; int spos[V6_STREAMS];
+    for(int s=0;s<V6_STREAMS;s++){
+      if(ip+slen[s]>in_len){ model_free(m); return -3; }
+      sptr[s]=in+ip; spos[s]=0; ip+=slen[s];
+    }
+    int bitidx=0; int sidx=0;
+    int seg_end=pos+seg_out_len;
+    if(seg_end>out_len){ model_free(m); return -3; }
+    #define DEC6(tab,idx) ({ \
+      int _p=(tab)[idx]; \
+      int _s=sidx; sidx=(sidx+1)&(NS-1); bitidx++; \
+      uint32_t _x=states[_s]; \
+      uint32_t _slot=_x&4095; \
+      int _bit=_slot>=(uint32_t)(4096-_p); \
+      uint32_t _f=_bit?(uint32_t)_p:(uint32_t)(4096-_p); \
+      _x=_f*(_x>>12)+(_slot-(_bit?(uint32_t)(4096-_p):0)); \
+      if(_x<V6_L){ _x=(_x<<8)|(spos[_s]<slen[_s]?sptr[_s][spos[_s]++]:0); \
+        if(_x<V6_L) _x=(_x<<8)|(spos[_s]<slen[_s]?sptr[_s][spos[_s]++]:0); } \
+      states[_s]=_x; \
+      { int _np=_p+(((_bit<<12)-_p)>>rate); \
+        (tab)[idx]=(uint16_t)(_np<32?32:(_np>4064?4064:_np)); } \
+      _bit; })
+    #define RAW6() ({ \
+      int _s=sidx; sidx=(sidx+1)&(NS-1); bitidx++; \
+      uint32_t _x=states[_s]; \
+      uint32_t _slot=_x&4095; \
+      int _bit=_slot>=2048; \
+      _x=2048*(_x>>12)+(_slot-(_bit?2048:0)); \
+      if(_x<V6_L){ _x=(_x<<8)|(spos[_s]<slen[_s]?sptr[_s][spos[_s]++]:0); \
+        if(_x<V6_L) _x=(_x<<8)|(spos[_s]<slen[_s]?sptr[_s][spos[_s]++]:0); } \
+      states[_s]=_x; _bit; })
+    while(pos<seg_end){
+      int ps=pos&3;
+      int fctx=((state3<<2)|ps)<<4|(prevb>>4);
+      int is_match=DEC6(flag3,fctx);
+      if(!is_match){
+        int expected=(reps[0]>0&&reps[0]<=pos)?out[pos-reps[0]]:-1;
+        int base=(prevb>>lit_shift)*768;
+        int node=1,byte=0,mismatch=0;
+        int matched=(expected>=0&&(prev_match||matched_always));
+        for(int nb=0;nb<8;nb++){
+          int idx=base+node,match_bit=0;
+          if(matched&&!mismatch){
+            match_bit=(expected>>(7-nb))&1;
+            idx=base+256+(match_bit<<8)+node;
+          }
+          int bit=DEC6(lit4,idx);
+          if(matched&&!mismatch&&bit!=match_bit) mismatch=1;
+          node=(node<<1)|bit; byte=(byte<<1)|bit;
+        }
+        out[pos]=(uint8_t)byte; prevb=byte; pos++;
+        state3=0; prev_match=0;
+        continue;
+      }
+      int is_rep=DEC6(flag3,256+state3*4+ps);
+      int off,len;
+      if(is_rep){
+        int node=1;
+        node=(node<<1)|DEC6(flag3,288+ps*8+node);
+        node=(node<<1)|DEC6(flag3,288+ps*8+node);
+        int rep=node-4;
+        if(reps[rep]<=0){ model_free(m); return -3; }
+        off=reps[rep];
+        if(!DEC6(len3,0)){
+          int nd=1;
+          nd=(nd<<1)|DEC6(len3,32+nd); nd=(nd<<1)|DEC6(len3,32+nd);
+          nd=(nd<<1)|DEC6(len3,32+nd); len=nd-8+2;
+        } else if(!DEC6(len3,16)){
+          int nd=1;
+          nd=(nd<<1)|DEC6(len3,160+nd); nd=(nd<<1)|DEC6(len3,160+nd);
+          nd=(nd<<1)|DEC6(len3,160+nd); len=nd-8+10;
+        } else {
+          int nd=1;
+          for(int i=0;i<4;i++) nd=(nd<<1)|DEC6(len3,288+nd);
+          int slot=nd-16,rem=0;
+          for(int i=slot-1;i>=0;i--) rem=(rem<<1)|DEC6(len3,544+slot*16+i);
+          len=18+(1<<slot)-1+rem;
+        }
+        for(int r=rep;r>0;r--) reps[r]=reps[r-1];
+        reps[0]=off; state3=2;
+      } else {
+        if(!DEC6(len3,0)){
+          int nd=1;
+          nd=(nd<<1)|DEC6(len3,32+nd); nd=(nd<<1)|DEC6(len3,32+nd);
+          nd=(nd<<1)|DEC6(len3,32+nd); len=nd-8+2;
+        } else if(!DEC6(len3,16)){
+          int nd=1;
+          nd=(nd<<1)|DEC6(len3,160+nd); nd=(nd<<1)|DEC6(len3,160+nd);
+          nd=(nd<<1)|DEC6(len3,160+nd); len=nd-8+10;
+        } else {
+          int nd=1;
+          for(int i=0;i<4;i++) nd=(nd<<1)|DEC6(len3,288+nd);
+          int slot=nd-16,rem=0;
+          for(int i=slot-1;i>=0;i--) rem=(rem<<1)|DEC6(len3,544+slot*16+i);
+          len=18+(1<<slot)-1+rem;
+        }
+        int lc=len<=2?0:(len==3?1:(len==4?2:3));
+        int nd=1;
+        for(int i=0;i<6;i++) nd=(nd<<1)|DEC6(off3,lc*128+nd);
+        int slot=nd-64;
+        if(slot>40){ free(m); return -3; }
+        if(slot<4) off=slot+1;
+        else {
+          int nbits2=(slot>>1)-1;
+          int obase=((2|(slot&1))<<nbits2);
+          if(slot>=14){
+            int high=0;
+            for(int i=nbits2-1;i>=4;i--) high=(high<<1)|RAW6();
+            int node=1,low=0;
+            for(int i=0;i<4;i++){
+              int bit=DEC6(off3,4096+node);
+              node=(node<<1)|bit; low|=bit<<i;
+            }
+            off=obase+(high<<4)+low+1;
+          } else {
+            int val=0;
+            for(int i=nbits2-1;i>=0;i--) val=(val<<1)|DEC6(off3,2048+slot*16+i);
+            off=obase+val+1;
+          }
+        }
+        if(off<=0||off>pos||off>WINDOW){ model_free(m); return -3; }
+        reps[3]=reps[2]; reps[2]=reps[1]; reps[1]=reps[0]; reps[0]=off;
+        state3=1;
+      }
+      if(len<2||len>MAX_MATCH||pos+len>out_len){ model_free(m); return -3; }
+      if(off>=len) memcpy(out+pos,out+pos-off,(size_t)len);
+      else { int done=0; while(done<len){ int chunk=off<len-done?off:len-done;
+        memcpy(out+pos+done,out+pos+done-off,(size_t)chunk); done+=chunk; } }
+      pos+=len; prevb=out[pos-1]; prev_match=1;
+      if(bitidx>nbits+16){ model_free(m); return -3; }
+    }
+    if(bitidx!=nbits){ model_free(m); return -3; }
+    #undef DEC6
+    #undef RAW6
+  }
+  model_free(m);
   return pos==out_len?0:-3;
 }

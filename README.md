@@ -6,6 +6,16 @@ model-independent cognitive substrate: the LLM does generative language
 reasoning; MCA-X supplies persistent, typed, structured, evidence-aware,
 cross-domain memory and reasoning orchestration.
 
+**Release v0.8.0 — neural-arith v6 unified mode.** One mode
+collapsing the v3/v4/v5 codec frontiers as far as measured
+physics allows: accelerated optimal DP + matched-literal trees +
+binary rANS entropy, default neural mode, v1-v6 streams
+decodable, bit-exact Python reference. Measured honestly vs
+lzma preset 6: ratio -0.9..-2.2% and decode -27..-28% at
+>=64 KB on both corpora, encode parity at 64 KB — triple gate
+NOT passed broadly, ARCHIVAL stays lzma (docs/BENCHMARKS.md,
+docs/NEURAL_CODEC_RESEARCH.md v0.8.0).
+
 **Release v0.5.0 — build-out: every unfinished component finished.**
 Neural arithmetic coding implemented (experimental-archival, exact,
 ratio 2.072 vs lzma 2.028 on an 8 KB real-doc sample at ~700× encode

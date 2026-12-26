@@ -294,7 +294,7 @@ def codec_parity_benchmark(corpus: bytes | None = None,
     text), else distinct repo docs+code+tests concatenated."""
     import bz2 as bz2_mod
     import lzma as lzma_mod
-    from . import neural_arith2, neural_arith3, neural_arith4
+    from . import neural_arith2, neural_arith3, neural_arith4, neural_arith6
     source = "repo docs+code+tests (distinct)"
     if corpus is None and os.environ.get("MCA_X_BENCH_CORPUS"):
         with open(os.environ["MCA_X_BENCH_CORPUS"], "rb") as f:
@@ -325,6 +325,9 @@ def codec_parity_benchmark(corpus: bytes | None = None,
             rows.append({"size": size, "skipped": f"corpus only {len(corpus)} bytes"})
             continue
         contenders = [
+            ("neural-arith-v6-unified",
+             lambda d=data: neural_arith6.encode_v6(d, mode="unified")[0],
+             lambda c: neural_arith6.decode_v6(c)),
             ("neural-arith-v2", lambda d=data: neural_arith2.encode_v2(d)[0],
              lambda c, n=len(data): neural_arith2.decode_v2(c)),
             ("neural-arith-v3-fast",
@@ -395,7 +398,7 @@ def codec_parity_benchmark(corpus: bytes | None = None,
             gate["size"] = size
             gates.append(gate)
     return {"corpus_source": source, "corpus_bytes": len(corpus),
-            "native": neural_arith4.native_status(),
+            "native": neural_arith6.native_status(),
             "peak_rss_mb": round(resource.getrusage(
                 resource.RUSAGE_SELF).ru_maxrss / 1024, 1),
             "gates": gates,

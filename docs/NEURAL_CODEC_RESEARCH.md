@@ -292,3 +292,44 @@ ratio needs the context mixer / per-bit adaptation that decode
 speed forbids, and optimal parsing needs candidate search that
 encode speed forbids; CaSPAC moves both frontiers but does not
 collapse them into one mode.
+
+## v0.8.0 — unified mode: collapsing the frontiers (2026-12-26)
+
+Synthesis shipped as format v6 / mode "unified" (default neural
+mode): v4 token grammar + matched-literal adaptive binary trees
+(ratio), accelerated optimal DP (hash6 tries 32, dominant-match
+finder skip 24, 17/16-bit hash tables, cached offset prices) for
+encode, binary rANS entropy (8 interleaved streams, 64 KiB
+segments, encoder records (freq,cum) per adaptive bit, decoder
+replays identical model) replacing the range coder for decode.
+Host-native build (-march=native, portable fallback) measured
+~20% decode gain. Result: closest single mode on all three
+metrics, triple gate still NOT passed broadly (BENCHMARKS.md
+v0.8.0: ratio -0.9..-2.2%, decode -27..-28% vs lzma6 at >=64 KB,
+encode parity only at 64 KB). ARCHIVAL stays lzma.
+
+Measured ablations / rejected mechanisms (median-of-5, exact):
+- Symbol grammar (type/length/offset CDF + binary literals):
+  decode near parity (docs 256 KB 39.6 vs lzma6 42.3 MB/s) but
+  ratio collapsed (3.287 vs 3.553); richer contexts/decay worse.
+- Literal-symbol CDF hybrid: decode +~15% over binary, ratio
+  loss large (docs 3.35-3.45). Rejected.
+- Tree-symbol rANS (2-3 adaptive bits as one CDF symbol, exact
+  product frequencies): ratio preserved (3.534 vs 3.535), decode
+  slower (24.4-27.0 vs ~28.8 MB/s); adaptation overhead ate step
+  savings. Rejected.
+- Literal mixing (dual-tree, APM, order-2 hash): 0..+0.4% ratio,
+  decode worse; order-2 hurt ratio. Rejected.
+- Finer literal contexts (prev-byte shift <4), matched-always,
+  rate !=5, DP segment >4 KiB, streams 2/4 vs 8, finder
+  insert-step 2 (ratio-disastrous), PGO (no gain): rejected.
+- Parse quality ceiling: full DP + tries512 + no chain breaks +
+  candidate cap32 + length cap512 + minlen3: ratio docs 3.575,
+  SciFact 1 MB 3.651 — still below lzma6 ratio at 3-5x encode
+  cost. Ratio gap is model/grammar, not parse search.
+- Encode profile (SciFact 1 MB): find_candidates ~66% of encode;
+  offset-price caching removed repeated price_offset3 calls.
+- bz2 (BWT) ratio beats unified/lzma6 on SciFact (3.837 at 1 MB)
+  at ~16 MB/s decode; BWT/context-sorting literal segments and
+  suffix-array candidate generation remain unimplemented future
+  work, not claimed.

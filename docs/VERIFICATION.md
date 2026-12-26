@@ -152,3 +152,12 @@ unchanged.
   pass does not promote), CI-safe fast-encode parity (<=1.5x
   lzma6) + optimal ratio (<=1.02x lzma6 size) assertions.
   Benchmark exactness verified every row both corpora.
+
+- v0.8.0 neural-arith v6 unified: exact round-trips (edge cases
+  incl. >64 KiB entropy segments, 200 KB), Python<->native byte
+  identity, v1-v5 legacy decode via registry, corruption/
+  truncation/bad-magic/bad-version refusal, parallel=serial
+  (1.5 MB), unified default + gate assertion, CI-safe parity
+  margins; ASAN/UBSAN clean incl. corrupt-stream decode (slot
+  guard). Full suite 213 tests (207 pass locally, 6 Postgres
+  CI-gated skips).

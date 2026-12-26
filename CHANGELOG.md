@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.0 — Neural-arith v6 unified mode (2026-12-26)
+- One unified mode collapsing the v3/v4/v5 frontiers as far as
+  measured physics allows: v4 grammar + matched-literal adaptive
+  trees, accelerated optimal DP (tries 32, finder skip 24,
+  17/16-bit hash tables, cached offset prices), binary rANS
+  entropy (8 interleaved streams, 64 KiB segments). Default
+  neural mode; v1-v5 streams still decodable; bit-exact Python
+  reference; native build host-native by default with portable
+  fallback.
+- Measured vs lzma6 (BENCHMARKS.md v0.8.0): ratio -0.9..-2.2%,
+  decode -27..-28% at >=64 KB both corpora, encode parity at
+  64 KB only. Triple gate NOT passed broadly — ARCHIVAL stays
+  lzma, unified explicit-request only. No faked parity.
+- Rejected with measurements: symbol grammar, literal-symbol
+  CDF, tree-symbol rANS, literal mixing, finer literal contexts,
+  insert-step, PGO (docs/NEURAL_CODEC_RESEARCH.md v0.8.0).
+
 ## 0.7.0 — Neural-arith v3/v4/v5: optimal parser + CaSPAC decode parity (2026-12-25)
 - Price-based optimal parser: DP shortest-path over literal/match/
   rep tokens, prices (1/256 bit, integer log) from a frozen

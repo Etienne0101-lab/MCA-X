@@ -124,3 +124,10 @@ reference (`neural_arith4.py`), v1-v5 legacy decode, corruption
 refusal tests. 206 tests (7 new v4/v5). KVTC test fixture made
 independent of mutable docs. Design/ablation in
 NEURAL_CODEC_RESEARCH.md, tables in BENCHMARKS.md.
+
+## v0.8.0 — neural-arith v6 unified mode (2026-12-26)
+Unified mode shipped (format v6, default neural): accelerated
+optimal DP + matched-literal trees + binary rANS. Triple gate
+vs lzma6 not passed broadly (ratio/decode gaps measured in
+BENCHMARKS.md); ARCHIVAL stays lzma. Rejected mechanisms with
+measurements in NEURAL_CODEC_RESEARCH.md v0.8.0.

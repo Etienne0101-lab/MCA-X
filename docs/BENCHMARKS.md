@@ -529,3 +529,42 @@ Pareto points. ARCHIVAL stays lzma; `neural_archival_gate`
 evaluates all five modes per size. bz2 still beats every neural
 mode on ratio+encode on SciFact (decode slower); zstd3 decode
 is fastest at 1 MB with much lower ratio.
+
+## v0.8.0 neural-arith v6 unified mode vs lzma6 (2026-12-26)
+
+Single unified mode (format v6, default neural mode): v4 grammar +
+matched-literal adaptive trees, accelerated optimal DP (hash6
+tries 32, dominant-match finder skip 24, 17/16-bit hash tables,
+cached offset prices), binary rANS entropy (8 interleaved
+streams, 64 KiB segments) replacing the range coder. Native C
+built -O3 -march=native on host (portable fallback in
+scripts/build_native.py). Median of 5 + warmup, single-thread,
+exact-verified, same harness. Corpora: repo docs corpus
+(docs/*.md + README + CHANGELOG + mca_x/**/*.py + tests/*.py,
+892,740 bytes at measurement; drifts as repo changes, 1 MB row
+not padded) and BEIR SciFact text (7,783,563 bytes, fetched at
+eval time, CC BY-NC, not committed). VM CPU throttled/shared;
+ratios exact, speeds median.
+
+| Corpus/size | unified r/enc/dec | lzma6 r/enc/dec | lzma1 | bz2-9 | zstd19 |
+|---|---|---|---|---|---|
+| docs 8 KB | 2.028 / 4.41 / 15.18 | 2.090 / 2.91 / 21.85 | 2.042/7.75/25.44 | 2.106/4.84/15.00 | 2.118/4.10/323.82 |
+| docs 64 KB | 2.770 / 3.13 / 19.94 | 2.804 / 2.79 / 27.23 | 2.655/9.23/27.39 | 2.870/8.17/17.55 | 2.699/2.46/597.82 |
+| docs 256 KB | 3.553 / 2.30 / 27.02 | 3.618 / 2.49 / 37.14 | 3.312/10.92/35.03 | 3.639/8.86/19.74 | 3.517/2.30/682.56 |
+| SciFact 8 KB | 2.381 / 4.18 / 19.74 | 2.453 / 2.80 / 32.87 | 2.365/8.90/30.27 | 2.500/4.86/17.53 | 2.508/3.82/328.45 |
+| SciFact 64 KB | 2.944 / 2.73 / 22.23 | 2.970 / 2.71 / 30.94 | 2.768/9.51/29.04 | 3.096/7.78/18.23 | 2.928/2.10/570.96 |
+| SciFact 256 KB | 3.258 / 1.84 / 25.88 | 3.295 / 2.24 / 35.19 | 2.949/9.62/30.92 | 3.482/8.43/17.96 | 3.238/2.20/670.69 |
+| SciFact 1 MB | 3.605 / 1.12 / 29.77 | 3.687 / 1.68 / 41.53 | 3.111/8.45/32.62 | 3.837/7.84/15.64 | 3.625/1.95/715.89 |
+
+Triple-parity verdict (ratio AND encode AND decode >= lzma6):
+**NOT passed at any size/corpus.** Exact gaps at >=64 KB: ratio
+-0.9% to -2.2% below lzma6; encode at/above lzma6 at docs/SciFact
+64 KB (+12%/+1%), below at 256 KB+ (-8% docs, -18%/-33% SciFact);
+decode -27% to -28% below lzma6 (improved from v4 range-coder
+decode, still the binding constraint: ~45k tokens/256 KB, match
+token bits dominate; per-bit adaptive model replay is serial).
+Unified ratio beats zstd19 at 64 KB+ on both corpora; bz2-9
+ratio beats everything here (BWT) at far slower decode.
+ARCHIVAL stays lzma; unified is default neural mode,
+explicit-request only. Ablations/rejected mechanisms:
+docs/NEURAL_CODEC_RESEARCH.md v0.8.0.

@@ -65,7 +65,7 @@ tested).
 Real codecs: identity, zlib, gzip, bz2, lzma, structured-json (columnar
 transform, byte-exact), delta, zstd (extra or system binary), openzl
 (optional extra; in production image by default), neural-arith
-v3/v4/v5 CaSPAC (experimental-archival, explicit request only,
+v6 unified + v3/v4/v5 CaSPAC (experimental-archival, explicit request only,
 never profile-selected; five Pareto modes optimal/balanced/fast/
 decode-fast/accel — optimal ratio >= lzma6 on SciFact, decode-fast
 encode+decode parity class vs lzma6 at 64 KB+, no mode passes the
@@ -124,7 +124,7 @@ counter slope, prediction hit-rate collapse (auto-disable event).
 | TurboQuant | **Style adapter only**: no official implementation exists; random-rotation scalar quantization, measured recall gates, derivatives only |
 | KVTC | **Algorithm components implemented** (`mca_x/mxmf/kvtc.py`): per-head/channel PCA calibration, greedy bit allocation, quantization, entropy coding, attention-output error measured; integrated into session KV cache with profiles + exact fallback. Live model-internal KV still requires a local runtime exposing KV state (host exception) |
 | ZipLLM/BitX | **Principle implementation**: chunk dedup + XOR-delta + lossless, byte-exact; not the ZipLLM system |
-| Neural arithmetic coding | **Implemented v3/v4/v5 CaSPAC, experimental-archival candidate**: optimal DP parser + context mixer (v3), matched-literal trees (v4), causal-snapshot rANS (v5); native C accelerator with bit-exact Python references; v1-v5 streams decodable; SHA-256 verified, 16 MiB cap; optimal ratio >= lzma6 on SciFact, decode-fast encode+decode parity class, triple gate not passed by any mode — ARCHIVAL stays lzma (docs/NEURAL_CODEC_RESEARCH.md, BENCHMARKS.md) |
+| Neural arithmetic coding | **Implemented v6 unified + v3/v4/v5 CaSPAC, experimental-archival candidate**: unified accelerated optimal DP + matched-literal trees + binary rANS (v6, default neural mode), optimal DP parser + context mixer (v3), matched-literal trees (v4), causal-snapshot rANS (v5); native C accelerator with bit-exact Python references; v1-v6 streams decodable; SHA-256 verified, 16 MiB cap; unified closest single mode to lzma6 on ratio+encode+decode, triple gate not passed broadly — ARCHIVAL stays lzma (docs/NEURAL_CODEC_RESEARCH.md, BENCHMARKS.md) |
 | zstd | Real via extra or system binary |
 | Postgres MXMF backend | **Implemented**: fabric parity on pgstore (objects/segments BYTEA/manifest/tiers/consolidation/metrics/artifacts), migrations 003+004, integration-tested against real PostgreSQL 16; rollback drops tables + migration record and re-init reapplies |
 

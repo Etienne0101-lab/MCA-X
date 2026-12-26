@@ -1,7 +1,8 @@
 # GitHub Actions CI. NOTE: copy this file to .github/workflows/mca-x-ci.yml
 # in the repo (the connector used to push cannot write .github/workflows/).
-# Stephen: re-paste this updated file ONCE for v0.7.0 (test + docker +
-# postgres/MXMF + android-build jobs; GPU compose rendering validated,
+# Stephen: re-paste this updated file ONCE for v0.8.0 (test + docker +
+# postgres/MXMF + android-build jobs; native v6 unified tests included;
+# GPU compose rendering validated,
 # GPU execution itself needs your GPU host).
 name: MCA-X CI
 on: [push, pull_request]
