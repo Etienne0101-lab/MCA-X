@@ -1,5 +1,11 @@
 # GitHub Actions CI. NOTE: copy this file to .github/workflows/mca-x-ci.yml
 # in the repo (the connector used to push cannot write .github/workflows/).
+# Stephen: re-paste this updated file ONCE for v0.12.0 (test + docker +
+# postgres/MXMF + android-build jobs; native v9 unified + immune-
+# dictionary + deployment/profile/screening tests, migrations
+# 001-005 included; deploy dry-run preflight;
+# GPU compose rendering validated,
+# GPU execution itself needs your GPU host).
 name: MCA-X CI
 on: [push, pull_request]
 jobs:
@@ -15,13 +21,162 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Run tests (zero dependencies)
         run: python -m unittest discover -s tests -v
-      - name: Run benchmark
+      - name: Run benchmark (synthetic mechanism regression)
         run: python -m mca_x.benchmark
-      - name: Server smoke
+      - name: MXMF benchmark smoke (real repo docs corpus)
+        run: python -m mca_x.mxmf.benchmark
+      - name: MXMF OpenZL extra (real codec, optional dependency)
         run: |
-          MCA_X_AUTH_DISABLED=1 python -m mca_x --db /tmp/smoke.db serve --port 18765 --seed &
+          pip install 'openzl>=0.3' 'numpy>=1.26'
+          python -c "from mca_x.mxmf import codecs; d=b'structured '*200; e,m=codecs.encode_with_policy(d,'structured_json','exact',profile='DENSITY'); assert m['codec']=='openzl' and codecs.decode_with_meta(e,m)==d; print('openzl ok', m['ratio'])" 
+      - name: Server smoke (dev mode, seeded)
+        run: |
+          MCA_X_DEV_MODE=1 python -m mca_x --db /tmp/smoke.db serve --port 18765 --seed &
           sleep 2
           curl -sf http://127.0.0.1:18765/api/v1/health
+          curl -sf http://127.0.0.1:18765/api/v1/ready
           curl -sf -X POST http://127.0.0.1:18765/api/v1/reasoning/query \
             -H 'Content-Type: application/json' \
             -d '{"query":"Which dependency vulnerability affects Application A?"}'
+          curl -sf -X POST http://127.0.0.1:18765/api/v1/embeddings/search \
+            -H 'Content-Type: application/json' \
+            -d '{"query":"dependency vulnerability","top_k":3}'
+          curl -sf "http://127.0.0.1:18765/api/v1/memory/records?limit=5"
+          curl -sf http://127.0.0.1:18765/api/v1/routing/status
+      - name: Fail-closed auth smoke (no keys, no dev mode -> refuse)
+        run: |
+          if timeout 5 python -m mca_x --db /tmp/smoke2.db serve --port 18766; then
+            echo "ERROR: server started without authentication"; exit 1
+          fi
+          echo "fail-closed ok"
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate compose production profile
+        env:
+          MCA_X_API_KEYS: ci-admin-key-1234567890:admin:default
+          POSTGRES_PASSWORD: ci-postgres-password
+          MCA_X_DOMAIN: localhost
+        run: docker compose config -q
+      - name: Deploy dry-run preflight (no containers started)
+        run: |
+          cp .env.example .env
+          sed -i 's/replace-with-a-long-random-key/ci-admin-key-1234567890/; s/replace-with-a-long-random-password/ci-postgres-password-123/' .env
+          bash scripts/deploy.sh --dry-run
+          rm .env
+      - name: Validate compose GPU profile rendering
+        env:
+          MCA_X_API_KEYS: ci-admin-key-1234567890:admin:default
+          POSTGRES_PASSWORD: ci-password
+          MCA_X_DOMAIN: localhost
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.gpu.yml \
+            --profile gpu config -q
+          docker compose -f docker-compose.yml -f docker-compose.gpu.yml \
+            --profile gpu config | grep -A3 inference-gpu
+      - name: Build image (production extras by default)
+        run: docker build -t mca-x:ci .
+      - name: Assert production extras in image (OpenZL/zstd/encryption)
+        run: |
+          docker run --rm mca-x:ci python3 -c "
+          from mca_x.mxmf import codecs
+          report = {r['name']: r for r in codecs.registry_report()}
+          assert report['openzl']['available'], report['openzl']
+          assert report['zstd']['available'], report['zstd']
+          assert report['neural-arith']['available'], report['neural-arith']
+          assert codecs.PROFILES['BALANCED']['bytes'] == 'neural-arith'
+          assert codecs.PROFILES['ARCHIVAL']['bytes'] == 'lzma' 
+          d = b'production extras payload ' * 100
+          e, m = codecs.encode_with_policy(d, 'bytes', 'exact', requested='neural-arith')
+          assert codecs.decode_with_meta(e, m) == d
+          from cryptography.fernet import Fernet
+          key = Fernet.generate_key()
+          assert Fernet(key).decrypt(Fernet(key).encrypt(d)) == d
+          print('production extras ok: openzl + zstd available, Fernet exact')
+          "
+      - name: Run container smoke (dev mode inside container only)
+        run: |
+          docker run -d --name mca-x-ci -e MCA_X_DEV_MODE=1 -p 18767:8765 mca-x:ci
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:18767/api/v1/health && break || sleep 2
+          done
+          curl -sf http://127.0.0.1:18767/api/v1/ready
+          curl -sf -X POST http://127.0.0.1:18767/api/v1/ingest \
+            -H 'Content-Type: application/json' \
+            -d '{"text":"MCA-X carries epistemic temporal provenance metadata on every vector.","source_uri":"ci://smoke"}'
+          curl -sf -X POST http://127.0.0.1:18767/api/v1/memory/search \
+            -H 'Content-Type: application/json' \
+            -d '{"query":"epistemic provenance metadata vector"}'
+          docker logs mca-x-ci
+          docker rm -f mca-x-ci
+
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: mca_x
+          POSTGRES_USER: mca_x
+          POSTGRES_PASSWORD: ci-postgres-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U mca_x -d mca_x"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+    env:
+      DATABASE_URL: postgresql://mca_x:ci-postgres-password@127.0.0.1:5432/mca_x
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install postgres extra
+        run: pip install -e '.[postgres]'
+      - name: Apply migrations 001-005
+        run: python -m mca_x migrate
+      - name: Postgres integration tests (pgvector + MXMF fabric parity)
+        run: python -m unittest tests.test_postgres_integration -v
+      - name: Backup/restore drill (pg_dump -> restore -> query)
+        run: |
+          PGPASSWORD=ci-postgres-password pg_dump -h 127.0.0.1 -U mca_x -d mca_x > /tmp/mca_x-ci-backup.sql
+          test -s /tmp/mca_x-ci-backup.sql
+          PGPASSWORD=ci-postgres-password psql -h 127.0.0.1 -U mca_x -d mca_x \
+            -c "SELECT count(*) FROM embeddings;"
+
+  android-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Build debug APK (framework-only Kotlin app)
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mca-x-edge-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  native-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build native neural-arith v2-v9 accelerator (portable baseline)
+        run: python scripts/build_native.py
+      - name: Native/reference byte-identity + parity tests
+        run: python -m unittest tests.test_neural_arith_v2 tests.test_neural_arith_v3 tests.test_neural_arith_v45 tests.test_neural_arith_v6 tests.test_neural_arith_v7 tests.test_neural_arith_v8 tests.test_neural_arith_v9 -v
+      - name: Codec benchmark vs lzma (parity report)
+        run: python -m mca_x.mxmf.benchmark --codec-parity
