@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mca-x"
-version = "0.13.0"
+version = "0.14.0"
 description = "MCA-X — Multidimensional Cognitive Architecture: typed multidimensional memory, domain registry, hypergraph, domain-gated retrieval, neuro-symbolic constraints, model-independent inference gateway"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -537,3 +537,16 @@ sequential-write build pass for 4 output bytes per walk load.
 Measured profile shares and ablations in BENCHMARKS.md v0.13.0.
 No format change: checkpoints, tokens, and ratio untouched, so
 legacy streams decode faster with the new decoder.
+
+## v0.14.0 header entropy: the header was the redundancy
+Clustered-CDF BWT payload already beat bz2 payload; raw quanta
+tables + selectors (~470 B docs 64 KB) ate the win while their
+conditional entropy is far lower. Two-pass entropy-coded header
+(freq tables as quanta under adaptive exact-prev rANS, quanta
+under prev-bucket contexts, selectors adaptive) cut header to
+356 B and moved docs ratio from ~-0.1% to +1.59/+2.35% vs
+lzma6. Dropped by measurement: secondary contexts, prev-adaptive
+mixture, substring substitution, finer path choice, PPM, quanta
+capping, selector Viterbi smoothing, jump pointers on ctx path.
+Entropy cannot be eliminated; redundancy vs conditional-entropy
+estimates is the metric (BENCHMARKS.md v0.14.0).

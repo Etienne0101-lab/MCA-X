@@ -16,6 +16,18 @@ fixed (0.81 -> 4.82 MB/s), deploy --dry-run preflight, exact
 STEPHEN-ONLY runbook in docs/DEPLOYMENT.md. Next codec round
 continues later; deployment needs only CI paste + host/domain/keys.
 
+**Release v0.14.0 — neural-arith v10: entropy-minimized
+ctx-BWT + cyclic logic.** Entropy-coded header (the raw header
+was the redundancy), tuned cluster schedule, screened
+LZP/LZ/dictionary paths. Docs ratio vs lzma6 basement:
++1.59% (64 KB) / +2.35% (256 KB), was ~-0.1%; SciFact
++3.66/+6.03/+8.67%; encode 2.0-2.8x. Cyclic dictionary priming
+converges ~-9% cumulative stored bytes. Superiority gate
+(ratio +3%, encode 1.5x, decode 1.25x) still not passed broadly
+cold — ARCHIVAL stays lzma, version honesty 0.14.0 not 1.0.0.
+Entropy/redundancy + cyclic tables: docs/BENCHMARKS.md v0.14.0.
+v1-v9 streams decodable.
+
 **Release v0.11.0 — neural-arith v9: inheritance integration,
 fused-token decode symbolization, immune-memory dictionary.**
 Cluster-prototype genes inherited across segments (mutation +

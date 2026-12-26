@@ -209,3 +209,17 @@ versioned, apoptosis prune; held-out -15.7% stored bytes).
 Superiority gate passes nowhere; ARCHIVAL stays lzma;
 0.11.0 not 1.0.0. Next bottleneck: parallel inverse-MTF /
 LF-walk redesign or BWT-free symbolization.
+
+## v0.14.0 cyclic logic formalization (2026-12-26)
+
+Cyclic logic = feedback architecture where each cycle's output
+model primes the next: inheritance genes across segments,
+immune-memory dictionary across objects, consolidation across
+tiers, adaptive correction within streams. Entropy of the
+source cannot be eliminated (lossless lower bound = conditional
+entropy); cycles minimize redundancy toward that bound.
+Measured: sequential 64 KB docs chunks with dictionary from
+prior chunks converge to ~-9% cumulative stored bytes vs cold
+after 3-5 cycles (8.7% at cycle 7). Cold single-object
+superiority and cyclic/fabric superiority are distinct claims;
+only the former gates ARCHIVAL promotion.

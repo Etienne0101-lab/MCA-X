@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.14.0 — Entropy-minimized ctx-BWT v10 + cyclic logic (2026-12-26)
+- Honest frame: source entropy cannot be eliminated; lossless
+  coding is lower-bounded by conditional entropy. Goal =
+  minimize redundancy (achieved bpb minus measured conditional-
+  entropy estimates). Cyclic logic = feedback architecture
+  (inheritance genes, immune dictionary, consolidation) where
+  each cycle's output model primes the next, converging toward
+  the entropy bound. Measured tables in docs/BENCHMARKS.md.
+- Diagnosis: v9 fused tokens lose 0.4-0.6% ratio vs v8 ctx
+  symbols; v8 clustered-CDF payload already beats bz2 payload,
+  but the raw stored header (quanta tables + selectors) ate the
+  win. Header was the redundancy.
+- v10: ctx-BWT symbols, tuned cluster schedule (K12/W64 large,
+  K6/W96 mid, K4/W128 small), entropy-coded header (quanta
+  context-freq tables stored as quanta under an adaptive
+  exact-prev rANS model, quanta under those tables, selectors
+  adaptive exact-prev), 8 checkpoint chains, packed LF walk,
+  uint8 alias. Screened LZP/LZ/dictionary paths by actual size.
+- Docs ratio vs lzma6: 64 KB +1.59%, 256 KB +2.35% (was ~-0.1%);
+  SciFact +3.66%/+6.03%/+8.67% at 64 KB/256 KB/1 MB. Encode
+  2.0-2.8x lzma6. Decode ~0.85-1.04x at 64/256 KB in this
+  round's measurements (CPU-shared VM; v0.13.0 reported higher
+  under min-of-15). Superiority gate (+3% ratio, 1.5x encode,
+  1.25x decode, broadly) still not passed cold: docs ratio and
+  decode miss. ARCHIVAL stays lzma; version stays 0.x honestly.
+- Cyclic dictionary priming measured: sequential 64 KB docs
+  chunks, dictionary from prior chunks, cumulative stored bytes
+  -8.7% vs cold after 8 cycles (converging ~-9%).
+- Legacy v1-v9 decode preserved; v9 modes remain as
+  unified-v9 etc. Native C + bit-exact Python reference.
+
 ## 0.13.0 — Decode-wall round + CI zero-dep root-cause fix (2026-12-26)
 - Decoder-only v9 ft-BWT optimizations (format/ratio unchanged,
   legacy streams decode faster): 32-bit packed rANS alias, uint8

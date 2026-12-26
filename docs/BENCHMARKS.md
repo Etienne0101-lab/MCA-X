@@ -927,3 +927,92 @@ Reproduced with Python 3.11.18, CI=true, no native, no numpy:
 1 failure (test_pca_and_bit_allocation_invariants). Fixed:
 sign-insensitive power-iteration convergence + explicit
 descending sort of eigenpairs in pca_basis zero-dep path.
+
+## v0.14.0 — entropy-minimized ctx-BWT v10 + cyclic logic (2026-12-26)
+
+Honest frame: source entropy cannot be eliminated. Lossless
+coding is lower-bounded by conditional entropy; the goal is
+minimizing redundancy = achieved bits/byte minus measured
+conditional-entropy estimates. "Cyclic logic" is the feedback
+architecture (inheritance genes, immune dictionary,
+consolidation, adaptive correction) where each cycle's output
+model primes the next cycle, converging toward that bound.
+
+Diagnosis: docs corpus (code+markdown+tests mix). Per-type:
+markdown v9 already beats lzma6; Python/tests trail slightly.
+v9 fused tokens lose 0.4-0.6% ratio vs v8 ctx symbols. v8
+clustered-CDF ideal payload already beats bz2 payload, but the
+raw stored header (6-bit quanta tables + selectors; ~470 B at
+docs 64 KB, ~1,218 B at 256 KB) ate the win. Quanta-sequence
+conditional entropy is far below raw size: the header was the
+redundancy. Mechanisms A/B'd and dropped by measurement:
+order-1/2 secondary contexts over BWT symbols (hurt), prev-
+adaptive mixture (+~5-25 B ideal, not worth decode cost),
+substring substitution (destroys BWT context, hurt), finer
+segment path choice (context loss, hurt), naive PPM (adaptation
+lag, much worse), quanta capping (payload loss > header gain),
+selector switch-penalty Viterbi (hurt), base+delta table sharing
+(worse than two-pass), 4-step LF jump pointers on ctx path
+(build cost dominates; packed walk faster: 13.4 -> 7.5 ms).
+
+Shipped v10: ctx-BWT symbols (v8 symbolization), tuned cluster
+schedule (K12/W64 >=98K syms, K6/W96 mid, K4/W128 small),
+entropy-coded header (quanta context-freq tables stored as
+quanta under adaptive exact-prev rANS, quanta under those
+tables with prev_q>>4 contexts, selectors adaptive exact-prev;
+header 356 B docs 64 KB / 1,215 B docs 256 KB), 8 checkpoint
+chains, packed LF walk, uint8 rANS alias, screened
+LZP/LZ/dictionary paths by actual size. Native C + bit-exact
+Python reference; legacy v1-v9 decode preserved.
+
+Measured (median-of-7, this VM, single-thread; corpus grew
+slightly with the new module):
+
+| corpus/size | v10 B | lzma6 | lzma9e | bz2-9 | zstd19 | ratio vs lzma6 | enc | dec |
+|---|---|---|---|---|---|---|---|---|
+| docs 8 KB | 4,093 | 3,920 | 3,932 | 3,889 | 3,872 | -4.23% | 1.47x | 1.11x |
+| docs 64 KB | 22,806 | 23,168 | 23,212 | 22,703 | 24,051 | +1.59% | 2.05x | 1.04x |
+| docs 256 KB | 74,796 | 76,556 | 76,676 | 75,225 | 79,345 | +2.35% | 2.23x | 0.92x |
+| docs 1 MB | 209,214 | 208,196 | 208,104 | 215,747 | 213,560 | -0.49% | 2.53x | 0.70x |
+| SciFact 8 KB | 3,475 | 3,340 | 3,344 | 3,277 | 3,266 | -3.88% | 2.48x | 1.09x |
+| SciFact 64 KB | 21,285 | 22,064 | 22,116 | 21,170 | 22,382 | +3.66% | 2.10x | 1.01x |
+| SciFact 256 KB | 75,026 | 79,552 | 79,676 | 75,287 | 80,968 | +6.03% | 2.03x | 0.85x |
+| SciFact 1 MB | 261,680 | 284,380 | 284,628 | 273,298 | 289,227 | +8.67% | 2.80x | 0.76x |
+
+Decode note: this round's median decode multiples are below
+v0.13.0's min-of-15 report (shared-CPU VM variance; lzma decode
+is fast at larger sizes). ctx symbols are ~1.5x fused-token
+count, so v10 decode trails v9's best-case while winning ratio.
+
+Entropy/redundancy (plug-in order-k bpb; order-3 is optimistic,
+model cost excluded):
+
+| corpus/size | H0 | H1 | H2 | H3 | v9 | v10 | lzma6 | bz2 |
+|---|---|---|---|---|---|---|---|---|
+| docs 64 KB | 5.153 | 3.774 | 2.563 | 1.524 | 2.832 | 2.784 | 2.828 | 2.771 |
+| docs 256 KB | 5.189 | 3.969 | 2.756 | 1.738 | 2.323 | 2.283 | 2.336 | 2.296 |
+| docs 1 MB | 4.855 | 3.701 | 2.577 | 1.691 | 1.619 | 1.596 | 1.588 | 1.646 |
+| SciFact 64 KB | 4.570 | 3.557 | 2.664 | 1.689 | 2.629 | 2.598 | 2.693 | 2.584 |
+| SciFact 256 KB | 4.617 | 3.624 | 2.805 | 1.936 | 2.321 | 2.290 | 2.428 | 2.298 |
+| SciFact 1 MB | 4.642 | 3.654 | 2.874 | 2.046 | 2.025 | 1.996 | 2.170 | 2.085 |
+
+Redundancy gap vs H2 shrank (docs 64 KB: v9 +0.269 -> v10
++0.221 bpb; docs 256 KB: -0.433 -> -0.473, i.e. below order-2
+plug-in thanks to BWT context). Gap vs optimistic H3 remains
+~0.55-1.26 bpb; that is model-cost + adaptation reality, not
+eliminable entropy.
+
+Cyclic convergence (sequential 64 KB docs chunks; dictionary =
+prior chunks capped 128 KB; cumulative stored bytes):
+cycle 0 cold 22,806; cumulative saving vs cold: cycle1 3.0%,
+cycle2 7.1%, cycle3 9.3%, cycle4 9.2%, cycle5 9.6%, cycle6
+9.1%, cycle7 8.7%. Converges ~-9% cumulative. Deterministic,
+tenant-isolated via fabric dictionary versioning, canonical
+originals never mutated. Cyclic/fabric superiority is reported
+separately from cold single-object superiority.
+
+Superiority verdict: ratio >=+3% cold at SciFact 64 KB+ only;
+docs +1.59/+2.35% (blocker narrowed, not cleared); encode
+>=1.5x everywhere >=64 KB; decode >=1.25x nowhere in this
+round's medians. Gate not broad; ARCHIVAL stays lzma; v0.14.0
+not 1.0.0.

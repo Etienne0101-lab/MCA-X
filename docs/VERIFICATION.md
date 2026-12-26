@@ -198,3 +198,8 @@ unchanged.
   health/ready/metrics/prometheus + graceful shutdown verified
   locally (SQLite); Docker/compose/APK proofs in CI after
   Stephen pastes final workflow (no Docker in dev VM).
+- v0.14.0 neural-arith v10: exact round-trips all modes incl.
+  full-alphabet, native/reference byte identity, legacy v9 via
+  codec registry, corruption refusal, dictionary priming +
+  missing/mismatched refusal, cyclic convergence, gate v10
+  rows (tests/test_neural_arith_v10.py, 9 tests).

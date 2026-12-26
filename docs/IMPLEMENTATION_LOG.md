@@ -189,3 +189,11 @@ gate); screening cost-bound defect fix (repetitive unified encode
 compose env passthrough; Stephen runbook + security checklist;
 load/backup drills measured. Next codec round later today per
 Stephen; deployment awaits CI paste + host/domain/keys.
+
+## v0.14.0 — entropy-minimized ctx-BWT v10 + cyclic logic (2026-12-26)
+Diagnosis: raw header was the redundancy; v9 fused tokens lose
+ratio vs v8 ctx symbols. v10 entropy-coded header + tuned
+clusters; docs ratio +1.59/+2.35% vs lzma6 (was ~-0.1%),
+SciFact +3.66/+6.03/+8.67%, encode 2.0-2.8x, decode medians
+below 1.25x this round. Cyclic dictionary priming converges
+~-9% cumulative. Gate not broad; ARCHIVAL stays lzma; 0.14.0.
