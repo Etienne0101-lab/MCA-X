@@ -48,13 +48,17 @@ class CtxBwtV10Tests(unittest.TestCase):
         self.assertEqual(codecs.get_codec("neural-arith").decode(enc),
                          data)
 
-    def test_codec_default_is_v10(self):
+    def test_codec_default_is_v11_legacy_v10_mode(self):
         codec = codecs.get_codec("neural-arith")
-        self.assertEqual(codec.version, "10")
+        self.assertEqual(codec.version, "11")
         data = CORPUS[:16384]
         enc, params = codec.encode(data, {"force_reference": True})
-        self.assertEqual(enc[4], 10)
+        self.assertEqual(enc[4], 11)
         self.assertEqual(codec.decode(enc), data)
+        enc10, _ = codec.encode(
+            data, {"mode": "unified-v10", "force_reference": True})
+        self.assertEqual(enc10[4], 10)
+        self.assertEqual(codec.decode(enc10), data)
 
     def test_corruption_refused(self):
         data = CORPUS[:16384]

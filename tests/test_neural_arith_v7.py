@@ -69,9 +69,9 @@ class NeuralArithV7Tests(unittest.TestCase):
     def test_legacy_decode_via_registry(self):
         data = DOCS[:16384]
         codec = codecs.get_codec("neural-arith")
-        self.assertEqual(codec.version, "10")
+        self.assertEqual(codec.version, "11")
         encoded, params = codec.encode(data)
-        self.assertEqual(params["format_version"], 10)
+        self.assertEqual(params["format_version"], 11)
         self.assertEqual(codec.decode(encoded), data)
         for mode in ("bwt", "lz", "unified-v7", "unified-v6", "optimal",
                      "balanced", "fast", "decode-fast", "accel"):

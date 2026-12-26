@@ -16,6 +16,23 @@ fixed (0.81 -> 4.82 MB/s), deploy --dry-run preflight, exact
 STEPHEN-ONLY runbook in docs/DEPLOYMENT.md. Next codec round
 continues later; deployment needs only CI paste + host/domain/keys.
 
+**Release v0.15.0 — neural-arith v11: fused-ctx BWT decode
+lever + peak preservation.** Fused (zero-run, literal) tokens
+with finer classes (run exact <=15, literal exact <=31),
+factorized clustered CDF tables in the v10 entropy-coded
+header, 14-bit rANS precision (freq-floor waste 20% -> 5%);
+fused window decode+expansion, two-level alias, 32-byte SIMD
+MTF head. Native ctx decoder sped up in place (legacy v10
+streams decode faster, bytes unchanged); ctx path preserved
+as explicit `ctx` mode + actual-size candidate below 64 KB.
+Docs ratio vs lzma6 +2.37% at 256 KB (peak maintained),
+SciFact +5.95/+8.79% at 256 KB/1 MB, encode 2.4-3.4x, decode
+medians around the 1.25x mark at 256 KB on the shared-CPU VM
+(run variance documented). Superiority gate still not passed
+broadly cold — ARCHIVAL stays lzma, version honesty 0.15.0
+not 1.0.0. Peak-vs-current table: docs/BENCHMARKS.md v0.15.0.
+v1-v10 streams decodable.
+
 **Release v0.14.0 — neural-arith v10: entropy-minimized
 ctx-BWT + cyclic logic.** Entropy-coded header (the raw header
 was the redundancy), tuned cluster schedule, screened

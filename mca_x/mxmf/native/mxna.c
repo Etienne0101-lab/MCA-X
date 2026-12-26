@@ -17,6 +17,12 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSSE3__)
+#include <tmmintrin.h>
+#endif
+#if defined(__SSE4_1__)
+#include <smmintrin.h>
+#endif
 
 #define NIN 10
 #define NTAB 8
@@ -419,7 +425,7 @@ int mxna_decode_block(const uint8_t*in,int in_len,uint8_t*out,int out_len){
   return 0;
 }
 
-const char* mxna_version(void){ return "mxna-8.0"; }
+const char* mxna_version(void){ return "mxna-9.0"; }
 
 
 /* ================= neural-arith v3: optimal parser =================
@@ -5389,7 +5395,7 @@ static int ctx10_encode(const uint8_t*in,int n,const int*sa,
   }
   return p;
 }
-static int ctx10_decode(const uint8_t*in,int in_len,uint8_t*out,int out_len){
+static int ctx10_decode_legacy(const uint8_t*in,int in_len,uint8_t*out,int out_len){
   int n=out_len, m=n+1;
   if(in_len<V10_CHAINS*4+33+8) return -3;
   uint32_t checkpoints[V10_CHAINS];
@@ -5640,6 +5646,281 @@ static int ctx10_decode(const uint8_t*in,int in_len,uint8_t*out,int out_len){
   free(lfpack);
   return 0;
 }
+
+/* fast ctx decoder (fused window rANS+expansion, packed freq/cum,
+   32-byte SIMD MTF head, uint8 L + memset runs); legacy decoder
+   retained for the full-alphabet case. Format unchanged: legacy
+   v10 streams decode faster, bytes identical. */
+static int ctx10_decode_fast(const uint8_t*in,int in_len,uint8_t*out,int out_len){
+  int n=out_len, m=n+1;
+  if(in_len<V10_CHAINS*4+33+8) return -3;
+  uint32_t checkpoints[V10_CHAINS];
+  for(int c=0;c<V10_CHAINS;c++)
+    checkpoints[c]=(uint32_t)in[c*4]|((uint32_t)in[c*4+1]<<8)|
+                   ((uint32_t)in[c*4+2]<<16)|((uint32_t)in[c*4+3]<<24);
+  const uint8_t*bitmap=in+V10_CHAINS*4;
+  int present[257]; int npresent=0;
+  for(int v=0;v<257;v++) if(bitmap[v>>3]&(1<<(v&7))) present[npresent++]=v;
+  if(npresent<1||present[0]!=0) return -3;
+  int alpha=npresent+1;
+  int p=V10_CHAINS*4+33;
+  int nsyms=(int)((uint32_t)in[p]|((uint32_t)in[p+1]<<8)|
+                  ((uint32_t)in[p+2]<<16)|((uint32_t)in[p+3]<<24));
+  int header_len=(int)((uint32_t)in[p+4]|((uint32_t)in[p+5]<<8)|
+                  ((uint32_t)in[p+6]<<16)|((uint32_t)in[p+7]<<24));
+  p+=8;
+  if(nsyms<0||nsyms>2*m+16||header_len<4||p+header_len>in_len) return -3;
+  int K,W; v10_kw_for(nsyms,&K,&W);
+  int nwin=(nsyms+W-1)/W;
+  int*qt=(int*)malloc((size_t)K*alpha*sizeof(int));
+  int*assign_i=(int*)malloc((size_t)(nwin>0?nwin:1)*sizeof(int));
+  /* packed per-symbol freq|cum<<16, u8 alias per cluster */
+  uint32_t*fc=(uint32_t*)malloc((size_t)K*alpha*sizeof(uint32_t));
+  uint8_t*alias=(uint8_t*)malloc((size_t)K*4096);
+  uint8_t*assign=(uint8_t*)malloc((size_t)(nwin>0?nwin:1));
+  uint8_t*lidx=(uint8_t*)malloc((size_t)m);
+  uint32_t*lfpack=(uint32_t*)malloc((size_t)m*sizeof(uint32_t));
+  if(!qt||!assign_i||!fc||!alias||!assign||!lidx||!lfpack){
+    free(qt);free(assign_i);free(fc);free(alias);free(assign);
+    free(lidx);free(lfpack); return -1;
+  }
+  int hr=v10_header_decode(in+p,header_len,K,alpha,nwin,qt,assign_i);
+  if(hr!=0){
+    free(qt);free(assign_i);free(fc);free(alias);free(assign);
+    free(lidx);free(lfpack); return hr;
+  }
+  p+=header_len;
+  for(int w=0;w<nwin;w++) assign[w]=(uint8_t)assign_i[w];
+  free(assign_i);
+  {
+    uint16_t freq[258]; uint16_t cum[259];
+    for(int k=0;k<K;k++){
+      v8_freq_from_q(qt+k*alpha,alpha,freq,cum);
+      for(int s2=0;s2<alpha;s2++)
+        fc[k*alpha+s2]=(uint32_t)freq[s2]|((uint32_t)cum[s2]<<16);
+      uint8_t*al=alias+k*4096;
+      int sym=0;
+      for(int slot=0;slot<4096;slot++){
+        while(sym+1<alpha&&cum[sym+1]<=slot) sym++;
+        al[slot]=(uint8_t)(sym>255?255:sym);
+      }
+    }
+  }
+  free(qt);
+  int streams=8;
+  if(in_len-p<streams*8){
+    free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3;
+  }
+  const uint8_t*strm[8]; int slen[8]; int spos[8]; uint32_t state[8];
+  int q=p;
+  for(int s=0;s<streams;s++){
+    slen[s]=(int)((uint32_t)in[q]|((uint32_t)in[q+1]<<8)|
+                  ((uint32_t)in[q+2]<<16)|((uint32_t)in[q+3]<<24));
+    q+=4; spos[s]=0;
+    if(slen[s]<0){ free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3; }
+  }
+  for(int s=0;s<streams;s++){
+    state[s]=(uint32_t)in[q]|((uint32_t)in[q+1]<<8)|
+             ((uint32_t)in[q+2]<<16)|((uint32_t)in[q+3]<<24);
+    q+=4;
+  }
+  for(int s=0;s<streams;s++){
+    if(q+slen[s]>in_len){
+      free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3;
+    }
+    strm[s]=in+q; q+=slen[s];
+  }
+  if(q!=in_len){ free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3; }
+  if(alpha>256||npresent>256){
+    free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3;
+  }
+  /* fused per-window: rANS decode W symbols to stack buffer, expand */
+  int counts[257]={0};
+  uint8_t lst[256];
+  for(int i=0;i<256;i++) lst[i]=(uint8_t)i;
+  int llen=0;
+  long pend_run=0; long pend_mult=0; int in_run=0;
+#if defined(__SSSE3__) && defined(__SSE4_1__)
+  static uint8_t shuf[32][32];
+  static int shuf_ready=0;
+  if(!shuf_ready){
+    for(int pp=0;pp<32;pp++) for(int i=0;i<32;i++)
+      shuf[pp][i]=(uint8_t)(i==0?pp:(i<=pp?i-1:i));
+    shuf_ready=1;
+  }
+  __m128i head=_mm_loadu_si128((const __m128i*)lst);
+  __m128i head2=_mm_loadu_si128((const __m128i*)(lst+16));
+  __m128i shufv[32][2];
+  __m128i blendm[16];
+  {
+    static uint8_t bm[16][16]; static int bm_ready=0;
+    if(!bm_ready){
+      for(int pp=16;pp<32;pp++) for(int i=0;i<16;i++)
+        bm[pp-16][i]=(uint8_t)((16+i>pp)?0xFF:0x00);
+      bm_ready=1;
+    }
+    for(int i=0;i<16;i++) blendm[i]=_mm_loadu_si128((const __m128i*)bm[i]);
+  }
+  for(int pp=0;pp<32;pp++){
+    shufv[pp][0]=_mm_loadu_si128((const __m128i*)shuf[pp]);
+    shufv[pp][1]=_mm_loadu_si128((const __m128i*)(shuf[pp]+16));
+  }
+#endif
+  uint8_t symbuf[128];
+  for(int wi=0;wi<nwin;wi++){
+    int k=assign[wi];
+    const uint32_t* fck=fc+k*alpha;
+    const uint8_t* al=alias+k*4096;
+    int cnt=W; if(wi==nwin-1) cnt=nsyms-wi*W;
+    int base=wi*W;
+    for(int j=0;j<cnt;j++){
+      int s=(base+j)&7;
+      uint32_t x=state[s];
+      int sym=al[x&4095];
+      uint32_t e=fck[sym];
+      x=(e&0xFFFFu)*(x>>12)+((x&4095)-(e>>16));
+      if(x<V5_L){
+        x=(x<<8)|(uint32_t)(spos[s]<slen[s]?strm[s][spos[s]]:0); spos[s]++;
+        if(x<V5_L){
+          x=(x<<8)|(uint32_t)(spos[s]<slen[s]?strm[s][spos[s]]:0); spos[s]++;
+          while(x<V5_L){
+            x=(x<<8)|(uint32_t)(spos[s]<slen[s]?strm[s][spos[s]]:0); spos[s]++;
+          }
+        }
+      }
+      state[s]=x;
+      symbuf[j]=(uint8_t)sym;
+    }
+    for(int j=0;j<cnt;j++){
+      int sym=symbuf[j];
+      if(sym<2){
+        if(!in_run){ in_run=1; pend_run=(sym==0)?1:2; pend_mult=2; }
+        else {
+          pend_run+=(sym==0?1:2)*pend_mult; pend_mult<<=1;
+          if(pend_run>m){ free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3; }
+        }
+      } else {
+        if(in_run){
+          if(llen+pend_run>m){ free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3; }
+#if defined(__SSSE3__) && defined(__SSE4_1__)
+          uint8_t ch0=(uint8_t)_mm_extract_epi8(head,0);
+#else
+          uint8_t ch0=lst[0];
+#endif
+          counts[ch0]+=(int)pend_run;
+          memset(lidx+llen,ch0,(size_t)pend_run);
+          llen+=(int)pend_run;
+          in_run=0;
+        }
+        int pp=sym-1;
+        if(pp>=npresent||llen>=m){ free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3; }
+#if defined(__SSSE3__) && defined(__SSE4_1__)
+        if(pp<16){
+          head=_mm_shuffle_epi8(head,shufv[pp][0]);
+          uint8_t ch=(uint8_t)_mm_extract_epi8(head,0);
+          lidx[llen++]=ch;
+          counts[ch]++;
+        } else if(pp<32){
+          __m128i tmp=_mm_shuffle_epi8(head2,shufv[pp-16][0]);
+          int ch=_mm_extract_epi8(tmp,0);
+          __m128i cross=_mm_alignr_epi8(head2,head,15);
+          head2=_mm_blendv_epi8(cross,head2,blendm[pp-16]);
+          head=_mm_shuffle_epi8(head,shufv[15][0]);
+          /* shufv[15][0] = [15,0,1..14]: byte0 wrong, insert ch */
+          head=_mm_insert_epi8(head,ch,0);
+          lidx[llen++]=(uint8_t)ch;
+          counts[ch]++;
+        } else {
+          _mm_storeu_si128((__m128i*)lst,head);
+          _mm_storeu_si128((__m128i*)(lst+16),head2);
+          uint8_t ch=lst[pp];
+          lidx[llen++]=ch;
+          counts[ch]++;
+          memmove(lst+1,lst,(size_t)pp); lst[0]=ch;
+          head=_mm_loadu_si128((const __m128i*)lst);
+          head2=_mm_loadu_si128((const __m128i*)(lst+16));
+        }
+#else
+        uint8_t ch=lst[pp];
+        lidx[llen++]=ch;
+        counts[ch]++;
+        memmove(lst+1,lst,(size_t)pp); lst[0]=ch;
+#endif
+      }
+    }
+  }
+  if(in_run){
+    if(llen+pend_run>m){ free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3; }
+#if defined(__SSSE3__) && defined(__SSE4_1__)
+    uint8_t ch0=(uint8_t)_mm_extract_epi8(head,0);
+#else
+    uint8_t ch0=lst[0];
+#endif
+    counts[ch0]+=(int)pend_run;
+    memset(lidx+llen,ch0,(size_t)pend_run);
+    llen+=(int)pend_run;
+  }
+  free(fc); free(alias); free(assign);
+  if(llen!=m){ free(lidx);free(lfpack); return -3; }
+  if(counts[0]!=1){ free(lidx);free(lfpack); return -3; }
+  int starts[257]; int run=0;
+  for(int v=0;v<npresent;v++){ starts[v]=run; run+=counts[v]; }
+  int occ[257]={0};
+  for(int i=0;i<m;i++){
+    int v=lidx[i];
+    int lf=starts[v]+occ[v]++;
+    lfpack[i]=((uint32_t)lf<<9)|(uint32_t)present[v];
+  }
+  free(lidx);
+  int chunk=(n+V10_CHAINS-1)/V10_CHAINS; if(chunk<1) chunk=1;
+  int idxs[V10_CHAINS]; int posp[V10_CHAINS]; int lens_c[V10_CHAINS];
+  for(int c=0;c<V10_CHAINS;c++){
+    int start=c*chunk; if(start>n) start=n;
+    int end=(c+1)*chunk; if(end>n) end=n;
+    posp[c]=end-1; lens_c[c]=end-start;
+    idxs[c]=(int)checkpoints[c];
+    if(idxs[c]<0||idxs[c]>=m){ free(lfpack); return -3; }
+  }
+  int minlen=lens_c[0];
+  for(int c=1;c<V10_CHAINS;c++) if(lens_c[c]<minlen) minlen=lens_c[c];
+  for(int step=0;step<minlen;step++){
+#if defined(__GNUC__)
+    for(int c=0;c<V10_CHAINS;c++)
+      __builtin_prefetch(&lfpack[idxs[c]],0,0);
+#endif
+    for(int c=0;c<V10_CHAINS;c++){
+      uint32_t e=lfpack[idxs[c]];
+      int v=(int)(e&511);
+      if(v<1){ free(lfpack); return -3; }
+      out[posp[c]--]=(uint8_t)(v-1);
+      idxs[c]=(int)(e>>9);
+#if defined(__GNUC__)
+      __builtin_prefetch(&lfpack[idxs[c]],0,0);
+#endif
+    }
+  }
+  for(int c=0;c<V10_CHAINS;c++){
+    for(int step=minlen;step<lens_c[c];step++){
+      uint32_t e=lfpack[idxs[c]];
+      int v=(int)(e&511);
+      if(v<1){ free(lfpack); return -3; }
+      out[posp[c]--]=(uint8_t)(v-1);
+      idxs[c]=(int)(e>>9);
+    }
+  }
+  free(lfpack);
+  return 0;
+}
+
+static int ctx10_decode(const uint8_t*in,int in_len,uint8_t*out,int out_len){
+  if(in_len>=V10_CHAINS*4+33){
+    const uint8_t*bitmap=in+V10_CHAINS*4;
+    int npresent=0;
+    for(int v=0;v<257;v++) if(bitmap[v>>3]&(1<<(v&7))) npresent++;
+    if(npresent>=256) return ctx10_decode_legacy(in,in_len,out,out_len);
+  }
+  return ctx10_decode_fast(in,in_len,out,out_len);
+}
 int mxna_encode_block_v10(const uint8_t*in,int n,uint8_t*out,int out_cap,
                           int mode,const uint8_t*dict,int dlen,
                           int dict_version,const uint8_t*dict_id){
@@ -5746,6 +6027,773 @@ int mxna_decode_block_v10(const uint8_t*in,int in_len,uint8_t*out,
     uint8_t*transformed=(uint8_t*)malloc((size_t)(tlen>0?tlen:1));
     if(!transformed) return -1;
     int r=ctx10_decode(in+5,in_len-5,transformed,tlen);
+    if(r==0) r=lzp8_decode(transformed,tlen,out,out_len);
+    free(transformed);
+    return r;
+  }
+  if(in[0]==3) return dict9_decode(in+1,in_len-1,out,out_len,dict,dlen,dict_version);
+  return -3;
+}
+
+/* ---- v11 fused-ctx BWT (v0.15.0 decode lever) ----
+   Fused (zero-run, literal) tokens with finer classes than v9
+   (run exact <=15, lit exact pp<=31: raw extra bits ~60% smaller),
+   factorized clustered CDF tables stored in the v10 entropy-coded
+   header (quanta+selectors under adaptive rANS), 8 interleaved
+   rANS streams, fused window decode+expansion, 32-byte SIMD MTF
+   head, uint8 L + memset runs, packed LF walk, 8 chains.
+   Peak preservation: ctx-BWT v10 path remains segment path 4 and
+   explicit mode; unified selects by actual size at small n and by
+   measured estimate screen at large n. */
+#define V11_NRC 22
+#define V11_NLC 38
+#define V11_ALPHA (V11_NRC*V11_NLC)
+#define V11_CHAINS 8
+static void v11_kw_for(int ntoks,int*k,int*w){
+  if(ntoks>=49152){ *k=12; *w=64; }
+  else if(ntoks>=16384){ *k=8; *w=128; }
+  else { *k=4; *w=128; }
+}
+static int v11_run_class(int run){
+  if(run<=15) return run;
+  if(run<=23) return 16;
+  if(run<=31) return 17;
+  if(run<=47) return 18;
+  if(run<=79) return 19;
+  if(run<=143) return 20;
+  return 21;
+}
+static int v11_lit_class(int lit){
+  if(lit<0) return 37;
+  if(lit<=31) return lit;
+  if(lit<=39) return 32;
+  if(lit<=47) return 33;
+  if(lit<=63) return 34;
+  if(lit<=95) return 35;
+  return 36;
+}
+static void bw11_extra(BitW9*b,int run,int lit){
+  if(run>=16&&run<=23) bw9_write(b,run-16,3);
+  else if(run>=24&&run<=31) bw9_write(b,run-24,3);
+  else if(run>=32&&run<=47) bw9_write(b,run-32,4);
+  else if(run>=48&&run<=79) bw9_write(b,run-48,5);
+  else if(run>=80&&run<=143) bw9_write(b,run-80,6);
+  else if(run>143){
+    int v=run-144;
+    for(;;){
+      if(v<128){ bw9_write(b,v,8); break; }
+      bw9_write(b,(v&127)|128,8); v>>=7;
+    }
+  }
+  if(lit>=96) bw9_write(b,lit-96,8);
+  else if(lit>=64) bw9_write(b,lit-64,5);
+  else if(lit>=48) bw9_write(b,lit-48,4);
+  else if(lit>=40) bw9_write(b,lit-40,3);
+  else if(lit>=32) bw9_write(b,lit-32,3);
+}
+static int v11_cluster(const uint16_t*syms,int ntoks,int K,int window,
+                       int*qt_r,int*qt_l,uint8_t*assign){
+  int nwin=(ntoks+window-1)/window;
+  short*win_rc=(short*)calloc((size_t)nwin*V11_NRC,sizeof(short));
+  short*win_lc=(short*)calloc((size_t)nwin*V11_NLC,sizeof(short));
+  int*proto_r=(int*)calloc((size_t)K*V11_NRC,sizeof(int));
+  int*proto_l=(int*)calloc((size_t)K*V11_NLC,sizeof(int));
+  int*sum_r=(int*)malloc((size_t)K*V11_NRC*sizeof(int));
+  int*sum_l=(int*)malloc((size_t)K*V11_NLC*sizeof(int));
+  if(!win_rc||!win_lc||!proto_r||!proto_l||!sum_r||!sum_l){
+    free(win_rc);free(win_lc);free(proto_r);free(proto_l);
+    free(sum_r);free(sum_l); return -1;
+  }
+  for(int i=0;i<ntoks;i++){
+    int w=i/window, s=syms[i];
+    win_rc[w*V11_NRC+s/V11_NLC]++;
+    win_lc[w*V11_NLC+s%V11_NLC]++;
+  }
+  for(int k=0;k<K;k++){
+    int w=(int)((long)k*nwin/K);
+    int tot=0;
+    for(int i=0;i<V11_NRC;i++) tot+=win_rc[w*V11_NRC+i];
+    if(tot==0) tot=1;
+    for(int i=0;i<V11_NRC;i++)
+      proto_r[k*V11_NRC+i]=(int)((long)win_rc[w*V11_NRC+i]*4096/tot);
+    for(int i=0;i<V11_NLC;i++)
+      proto_l[k*V11_NLC+i]=(int)((long)win_lc[w*V11_NLC+i]*4096/tot);
+  }
+  for(int iter=0;iter<12;iter++){
+    for(int k=0;k<K;k++){
+      for(int i=0;i<V11_NRC;i++)
+        qt_r[k*V11_NRC+i]=v8_quantize_q6(proto_r[k*V11_NRC+i]);
+      for(int i=0;i<V11_NLC;i++)
+        qt_l[k*V11_NLC+i]=v8_quantize_q6(proto_l[k*V11_NLC+i]);
+    }
+    for(int w=0;w<nwin;w++){
+      long best=1L<<60; int bk=0;
+      const short*rc=win_rc+w*V11_NRC, *lc=win_lc+w*V11_NLC;
+      for(int k=0;k<K;k++){
+        const int*qr=qt_r+k*V11_NRC, *ql=qt_l+k*V11_NLC;
+        long cost=0;
+        for(int i=0;i<V11_NRC;i++) cost+=(long)rc[i]*qr[i];
+        for(int i=0;i<V11_NLC;i++) cost+=(long)lc[i]*ql[i];
+        if(cost<best){ best=cost; bk=k; }
+      }
+      assign[w]=(uint8_t)bk;
+    }
+    memset(sum_r,0,(size_t)K*V11_NRC*sizeof(int));
+    memset(sum_l,0,(size_t)K*V11_NLC*sizeof(int));
+    for(int w=0;w<nwin;w++){
+      int k=assign[w];
+      for(int i=0;i<V11_NRC;i++) sum_r[k*V11_NRC+i]+=win_rc[w*V11_NRC+i];
+      for(int i=0;i<V11_NLC;i++) sum_l[k*V11_NLC+i]+=win_lc[w*V11_NLC+i];
+    }
+    for(int k=0;k<K;k++){
+      long tot=0;
+      for(int i=0;i<V11_NRC;i++) tot+=sum_r[k*V11_NRC+i];
+      if(tot>0){
+        for(int i=0;i<V11_NRC;i++)
+          proto_r[k*V11_NRC+i]=(int)((long)sum_r[k*V11_NRC+i]*4096/tot);
+        for(int i=0;i<V11_NLC;i++)
+          proto_l[k*V11_NLC+i]=(int)((long)sum_l[k*V11_NLC+i]*4096/tot);
+      }
+    }
+  }
+  for(int k=0;k<K;k++){
+    for(int i=0;i<V11_NRC;i++)
+      qt_r[k*V11_NRC+i]=v8_quantize_q6(proto_r[k*V11_NRC+i]);
+    for(int i=0;i<V11_NLC;i++)
+      qt_l[k*V11_NLC+i]=v8_quantize_q6(proto_l[k*V11_NLC+i]);
+  }
+  free(win_rc);free(win_lc);free(proto_r);free(proto_l);
+  free(sum_r);free(sum_l);
+  return 0;
+}
+
+static void v11_freq_from_weights(const int*w,int alpha,uint16_t*freq,
+                                  uint16_t*cum){
+  /* 14-bit precision: freq floor waste over 836-token alphabet
+     drops from 20% to 5% of probability mass */
+  long wsum=0; for(int s=0;s<alpha;s++) wsum+=w[s];
+  int sum=0;
+  for(int s=0;s<alpha;s++){
+    int f=1+(int)((long)(16384-alpha)*w[s]/wsum);
+    freq[s]=(uint16_t)f; sum+=f;
+  }
+  if(sum>16384){
+    int excess=sum-16384;
+    for(int s=0;s<alpha&&excess>0;s++){
+      int dec=(int)((long)excess*freq[s]/sum);
+      if(dec>freq[s]-1) dec=freq[s]-1;
+      freq[s]=(uint16_t)(freq[s]-dec); excess-=dec;
+    }
+    for(int s=0;s<alpha&&excess>0;s++)
+      if(freq[s]>1){ freq[s]--; excess--; }
+  } else if(sum<16384){
+    int bi=0;
+    for(int s=1;s<alpha;s++) if(w[s]>w[bi]) bi=s;
+    freq[bi]=(uint16_t)(freq[bi]+(16384-sum));
+  }
+  int run=0;
+  for(int s=0;s<alpha;s++){ cum[s]=(uint16_t)run; run+=freq[s]; }
+  cum[alpha]=16384;
+}
+static int ft11_encode(const uint8_t*in,int n,const int*sa,
+                       const int*rankv,uint8_t*out,int out_cap){
+  int m=n+1;
+  uint8_t present_bm[33]={0};
+  int present[257]; int npresent=0;
+  int*L=(int*)malloc((size_t)m*sizeof(int));
+  if(!L) return -1;
+  for(int i=0;i<m;i++){
+    int p=sa[i]-1; if(p<0) p=m-1;
+    int v=p==n?0:in[p]+1;
+    L[i]=v; present_bm[v>>3]|=(uint8_t)(1<<(v&7));
+  }
+  for(int v=0;v<257;v++) if(present_bm[v>>3]&(1<<(v&7)))
+    present[npresent++]=v;
+  if(npresent>256){ free(L); return -5; }
+  int lst[257]; int posidx[257];
+  for(int i=0;i<npresent;i++){ lst[i]=present[i]; posidx[present[i]]=i; }
+  uint16_t*syms=(uint16_t*)malloc((size_t)(m+1)*sizeof(uint16_t));
+  uint8_t*extra=(uint8_t*)malloc((size_t)m+64);
+  if(!syms||!extra){ free(L);free(syms);free(extra); return -1; }
+  BitW9 bw; bw.out=extra; bw.cap=m+64; bw.len=0; bw.acc=0;
+  bw.nbits=0; bw.err=0;
+  int ntoks=0, run=0;
+  for(int i=0;i<m;i++){
+    int ch=L[i]; int p=posidx[ch];
+    if(p==0){ run++; continue; }
+    syms[ntoks++]=(uint16_t)(v11_run_class(run)*V11_NLC+v11_lit_class(p));
+    bw11_extra(&bw,run,p);
+    run=0;
+    memmove(lst+1,lst,(size_t)p*sizeof(int)); lst[0]=ch;
+    for(int q=0;q<=p;q++) posidx[lst[q]]=q;
+  }
+  if(run){
+    syms[ntoks++]=(uint16_t)(v11_run_class(run)*V11_NLC+v11_lit_class(-1));
+    bw11_extra(&bw,run,-1);
+  }
+  free(L);
+  if(bw.nbits>0){
+    if(bw.len<bw.cap) extra[bw.len++]=(uint8_t)(bw.acc&0xFF);
+    else bw.err=1;
+  }
+  if(bw.err){ free(syms);free(extra); return -2; }
+  int extra_len=bw.len;
+  int K,W; v11_kw_for(ntoks,&K,&W);
+  int nwin=(ntoks+W-1)/W;
+  int*qt_r=(int*)malloc((size_t)K*V11_NRC*sizeof(int));
+  int*qt_l=(int*)malloc((size_t)K*V11_NLC*sizeof(int));
+  uint8_t*assign=(uint8_t*)malloc((size_t)(nwin>0?nwin:1));
+  int*assign_i=(int*)malloc((size_t)(nwin>0?nwin:1)*sizeof(int));
+  int*qt_flat=(int*)malloc((size_t)K*(V11_NRC+V11_NLC)*sizeof(int));
+  uint16_t*freq=(uint16_t*)malloc((size_t)K*V11_ALPHA*sizeof(uint16_t));
+  uint16_t*cum=(uint16_t*)malloc((size_t)K*(V11_ALPHA+1)*sizeof(uint16_t));
+  if(!qt_r||!qt_l||!assign||!assign_i||!qt_flat||!freq||!cum){
+    free(syms);free(extra);free(qt_r);free(qt_l);free(assign);
+    free(assign_i);free(qt_flat);free(freq);free(cum); return -1;
+  }
+  if(v11_cluster(syms,ntoks,K,W,qt_r,qt_l,assign)!=0){
+    free(syms);free(extra);free(qt_r);free(qt_l);free(assign);
+    free(assign_i);free(qt_flat);free(freq);free(cum); return -1;
+  }
+  for(int k=0;k<K;k++){
+    memcpy(qt_flat+k*(V11_NRC+V11_NLC),qt_r+k*V11_NRC,
+           V11_NRC*sizeof(int));
+    memcpy(qt_flat+k*(V11_NRC+V11_NLC)+V11_NRC,qt_l+k*V11_NLC,
+           V11_NLC*sizeof(int));
+    int w[V11_ALPHA];
+    for(int r=0;r<V11_NRC;r++)
+      for(int l=0;l<V11_NLC;l++)
+        w[r*V11_NLC+l]=V8_QW6[qt_r[k*V11_NRC+r]]*V8_QW6[qt_l[k*V11_NLC+l]];
+    v11_freq_from_weights(w,V11_ALPHA,freq+k*V11_ALPHA,
+                         cum+k*(V11_ALPHA+1));
+  }
+  for(int i=0;i<nwin;i++) assign_i[i]=assign[i];
+  int header_cap=K*(V11_NRC+V11_NLC)*2+nwin*2+1024;
+  uint8_t*header=(uint8_t*)malloc((size_t)header_cap);
+  if(!header){
+    free(syms);free(extra);free(qt_r);free(qt_l);free(assign);
+    free(assign_i);free(qt_flat);free(freq);free(cum); return -1;
+  }
+  int header_len=v10_header_encode(qt_flat,K,V11_NRC+V11_NLC,
+                                   assign_i,nwin,header,header_cap);
+  free(qt_r);free(qt_l);free(assign_i);free(qt_flat);
+  if(header_len<0){
+    free(syms);free(extra);free(assign);free(freq);free(cum);
+    free(header); return header_len;
+  }
+  int need=V11_CHAINS*4+33+12+header_len+64+extra_len+ntoks+1024;
+  if(need>out_cap){
+    free(syms);free(extra);free(assign);free(freq);free(cum);
+    free(header); return -2;
+  }
+  int p=0;
+  int chunk=(n+V11_CHAINS-1)/V11_CHAINS; if(chunk<1) chunk=1;
+  for(int c=0;c<V11_CHAINS;c++){
+    int end=(c+1)*chunk; if(end>n) end=n;
+    uint32_t cp=(uint32_t)rankv[end];
+    out[p++]=(uint8_t)(cp&0xFF); out[p++]=(uint8_t)((cp>>8)&0xFF);
+    out[p++]=(uint8_t)((cp>>16)&0xFF); out[p++]=(uint8_t)((cp>>24)&0xFF);
+  }
+  memcpy(out+p,present_bm,33); p+=33;
+  uint32_t fields[3]={(uint32_t)ntoks,(uint32_t)extra_len,
+                      (uint32_t)header_len};
+  for(int i=0;i<3;i++){
+    out[p++]=(uint8_t)(fields[i]&0xFF);
+    out[p++]=(uint8_t)((fields[i]>>8)&0xFF);
+    out[p++]=(uint8_t)((fields[i]>>16)&0xFF);
+    out[p++]=(uint8_t)((fields[i]>>24)&0xFF);
+  }
+  memcpy(out+p,header,(size_t)header_len); p+=header_len;
+  free(header);
+  int streams=8;
+  uint8_t*bufs[8]; int blens[8]; int bcaps[8];
+  uint32_t states[8];
+  for(int s=0;s<streams;s++){
+    bcaps[s]=ntoks+64; blens[s]=0;
+    bufs[s]=(uint8_t*)malloc((size_t)bcaps[s]);
+    if(!bufs[s]){
+      for(int q=0;q<s;q++) free(bufs[q]);
+      free(syms);free(extra);free(assign);free(freq);free(cum);
+      return -1;
+    }
+  }
+  for(int s=0;s<streams;s++){
+    uint32_t x=V5_L;
+    int i=ntoks-1-((ntoks-1-s)&(streams-1));
+    if(ntoks==0) i=-1;
+    while(i>=0){
+      int k=assign[i/W]; int sym=syms[i];
+      uint32_t f=freq[k*V11_ALPHA+sym];
+      uint32_t xmax=((V5_L>>14)<<8)*f;
+      while(x>=xmax){ bufs[s][blens[s]++]=(uint8_t)(x&0xFF); x>>=8; }
+      x=((x/f)<<14)+(x%f)+cum[k*(V11_ALPHA+1)+sym];
+      i-=streams;
+    }
+    states[s]=x;
+  }
+  free(syms);free(assign);free(freq);free(cum);
+  for(int s=0;s<streams;s++){
+    out[p++]=(uint8_t)(blens[s]&0xFF);
+    out[p++]=(uint8_t)((blens[s]>>8)&0xFF);
+    out[p++]=(uint8_t)((blens[s]>>16)&0xFF);
+    out[p++]=(uint8_t)((blens[s]>>24)&0xFF);
+  }
+  for(int s=0;s<streams;s++){
+    out[p++]=(uint8_t)(states[s]&0xFF);
+    out[p++]=(uint8_t)((states[s]>>8)&0xFF);
+    out[p++]=(uint8_t)((states[s]>>16)&0xFF);
+    out[p++]=(uint8_t)((states[s]>>24)&0xFF);
+  }
+  for(int s=0;s<streams;s++){
+    for(int i=blens[s]-1;i>=0;i--) out[p++]=bufs[s][i];
+    free(bufs[s]);
+  }
+  memcpy(out+p,extra,(size_t)extra_len); p+=extra_len;
+  free(extra);
+  return p;
+}
+static int ft11_decode(const uint8_t*in,int in_len,uint8_t*out,
+                       int out_len){
+  int n=out_len, m=n+1;
+  if(in_len<V11_CHAINS*4+33+12) return -3;
+  uint32_t checkpoints[V11_CHAINS];
+  for(int c=0;c<V11_CHAINS;c++)
+    checkpoints[c]=(uint32_t)in[c*4]|((uint32_t)in[c*4+1]<<8)|
+                   ((uint32_t)in[c*4+2]<<16)|((uint32_t)in[c*4+3]<<24);
+  const uint8_t*bitmap=in+V11_CHAINS*4;
+  int present[257]; int npresent=0;
+  for(int v=0;v<257;v++) if(bitmap[v>>3]&(1<<(v&7))) present[npresent++]=v;
+  if(npresent<1||npresent>256||present[0]!=0) return -3;
+  int p=V11_CHAINS*4+33;
+  int ntoks=(int)((uint32_t)in[p]|((uint32_t)in[p+1]<<8)|
+                  ((uint32_t)in[p+2]<<16)|((uint32_t)in[p+3]<<24));
+  int extra_len=(int)((uint32_t)in[p+4]|((uint32_t)in[p+5]<<8)|
+                      ((uint32_t)in[p+6]<<16)|((uint32_t)in[p+7]<<24));
+  int header_len=(int)((uint32_t)in[p+8]|((uint32_t)in[p+9]<<8)|
+                       ((uint32_t)in[p+10]<<16)|((uint32_t)in[p+11]<<24));
+  p+=12;
+  if(ntoks<0||ntoks>m+16||extra_len<0||header_len<4||
+     p+header_len>in_len) return -3;
+  int K,W; v11_kw_for(ntoks,&K,&W);
+  int nwin=(ntoks+W-1)/W;
+  int*qt=(int*)malloc((size_t)K*(V11_NRC+V11_NLC)*sizeof(int));
+  int*assign_i=(int*)malloc((size_t)(nwin>0?nwin:1)*sizeof(int));
+  uint32_t*fc=(uint32_t*)malloc((size_t)K*(V11_ALPHA+1)*sizeof(uint32_t));
+  uint16_t*alias=(uint16_t*)malloc((size_t)K*4096*sizeof(uint16_t));
+  uint8_t*assign=(uint8_t*)malloc((size_t)(nwin>0?nwin:1));
+  uint8_t*lidx=(uint8_t*)malloc((size_t)m);
+  uint32_t*lfpack=(uint32_t*)malloc((size_t)m*sizeof(uint32_t));
+  if(!qt||!assign_i||!fc||!alias||!assign||!lidx||!lfpack){
+    free(qt);free(assign_i);free(fc);free(alias);free(assign);
+    free(lidx);free(lfpack); return -1;
+  }
+  int hr=v10_header_decode(in+p,header_len,K,V11_NRC+V11_NLC,nwin,
+                           qt,assign_i);
+  if(hr!=0){
+    free(qt);free(assign_i);free(fc);free(alias);free(assign);
+    free(lidx);free(lfpack); return hr;
+  }
+  p+=header_len;
+  for(int w=0;w<nwin;w++) assign[w]=(uint8_t)assign_i[w];
+  free(assign_i);
+  {
+    uint16_t freq[V11_ALPHA]; uint16_t cum[V11_ALPHA+1];
+    int wgt[V11_ALPHA];
+    for(int k=0;k<K;k++){
+      const int*qr=qt+k*(V11_NRC+V11_NLC);
+      const int*ql=qr+V11_NRC;
+      for(int r=0;r<V11_NRC;r++)
+        for(int l=0;l<V11_NLC;l++)
+          wgt[r*V11_NLC+l]=V8_QW6[qr[r]]*V8_QW6[ql[l]];
+      v11_freq_from_weights(wgt,V11_ALPHA,freq,cum);
+      for(int s2=0;s2<V11_ALPHA;s2++)
+        fc[k*(V11_ALPHA+1)+s2]=(uint32_t)freq[s2]|((uint32_t)cum[s2]<<16);
+      fc[k*(V11_ALPHA+1)+V11_ALPHA]=(uint32_t)16384<<16;
+      /* two-level alias: 4096 coarse entries (slot>>2) + adjust;
+         alias build/cache 4x smaller than full 14-bit table */
+      uint16_t*al=alias+k*4096;
+      int sym=0;
+      for(int slot=0;slot<4096;slot++){
+        while(sym+1<V11_ALPHA&&cum[sym+1]<=(slot<<2)) sym++;
+        al[slot]=(uint16_t)sym;
+      }
+    }
+  }
+  free(qt);
+  int streams=8;
+  if(in_len-p<streams*8+extra_len){
+    free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3;
+  }
+  const uint8_t*strm[8]; int slen[8]; int spos[8]; uint32_t state[8];
+  int q=p;
+  for(int s=0;s<streams;s++){
+    slen[s]=(int)((uint32_t)in[q]|((uint32_t)in[q+1]<<8)|
+                  ((uint32_t)in[q+2]<<16)|((uint32_t)in[q+3]<<24));
+    q+=4; spos[s]=0;
+    if(slen[s]<0){ free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3; }
+  }
+  for(int s=0;s<streams;s++){
+    state[s]=(uint32_t)in[q]|((uint32_t)in[q+1]<<8)|
+             ((uint32_t)in[q+2]<<16)|((uint32_t)in[q+3]<<24);
+    q+=4;
+  }
+  for(int s=0;s<streams;s++){
+    if(q+slen[s]>in_len){
+      free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3;
+    }
+    strm[s]=in+q; q+=slen[s];
+  }
+  if(q+extra_len!=in_len){
+    free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3;
+  }
+  const uint8_t*extra=in+q;
+  const uint8_t*extra_end=extra+extra_len;
+  const uint8_t*extra_pos=extra;
+  uint32_t extra_acc=0; int extra_nbits=0;
+  int counts[257]={0};
+  uint8_t lst[256];
+  for(int i=0;i<256;i++) lst[i]=(uint8_t)i;
+  int llen=0;
+#if defined(__SSSE3__) && defined(__SSE4_1__)
+  static uint8_t shuf11[32][32];
+  static uint8_t bm11[16][16];
+  static int shuf11_ready=0;
+  if(!shuf11_ready){
+    for(int pp=0;pp<32;pp++) for(int i=0;i<32;i++)
+      shuf11[pp][i]=(uint8_t)(i==0?pp:(i<=pp?i-1:i));
+    for(int pp=16;pp<32;pp++) for(int i=0;i<16;i++)
+      bm11[pp-16][i]=(uint8_t)((16+i>pp)?0xFF:0x00);
+    shuf11_ready=1;
+  }
+  __m128i head=_mm_loadu_si128((const __m128i*)lst);
+  __m128i head2=_mm_loadu_si128((const __m128i*)(lst+16));
+  __m128i shufv[16];
+  __m128i blendm[16];
+  for(int pp=0;pp<16;pp++){
+    shufv[pp]=_mm_loadu_si128((const __m128i*)shuf11[pp]);
+    blendm[pp]=_mm_loadu_si128((const __m128i*)bm11[pp]);
+  }
+#endif
+  uint16_t symbuf[128];
+  for(int wi=0;wi<nwin;wi++){
+    int k=assign[wi];
+    const uint32_t*fck=fc+k*(V11_ALPHA+1);
+    const uint16_t*al=alias+k*4096;
+    int cnt=W; if(wi==nwin-1) cnt=ntoks-wi*W;
+    int base=wi*W;
+    for(int j=0;j<cnt;j++){
+      int s=(base+j)&7;
+      uint32_t x=state[s];
+      int slot=(int)(x&16383);
+      int sym=al[slot>>2];
+      while((fck[sym+1]>>16)<=(uint32_t)slot) sym++;
+      while((fck[sym]>>16)>(uint32_t)slot) sym--;
+      uint32_t e=fck[sym];
+      x=(e&0xFFFFu)*(x>>14)+((x&16383)-(e>>16));
+      if(x<V5_L){
+        x=(x<<8)|(uint32_t)(spos[s]<slen[s]?strm[s][spos[s]]:0); spos[s]++;
+        if(x<V5_L){
+          x=(x<<8)|(uint32_t)(spos[s]<slen[s]?strm[s][spos[s]]:0); spos[s]++;
+          while(x<V5_L){
+            x=(x<<8)|(uint32_t)(spos[s]<slen[s]?strm[s][spos[s]]:0); spos[s]++;
+          }
+        }
+      }
+      state[s]=x;
+      symbuf[j]=(uint16_t)sym;
+    }
+    for(int j=0;j<cnt;j++){
+      int sym=symbuf[j];
+      static uint8_t rc_of11[V11_ALPHA], lc_of11[V11_ALPHA];
+      static int rc11_ready=0;
+      if(!rc11_ready){ for(int t=0;t<V11_ALPHA;t++){ rc_of11[t]=(uint8_t)(t/V11_NLC); lc_of11[t]=(uint8_t)(t%V11_NLC); } rc11_ready=1; }
+      int rclass=rc_of11[sym], lclass=lc_of11[sym];
+      int run, lit;
+      if(rclass<=15) run=rclass;
+      else {
+        int bits=(rclass<=17)?3:(rclass==18?4:(rclass==19?5:(rclass==20?6:8)));
+        if(rclass==21){
+          long v=0; int shift=0;
+          for(;;){
+            while(extra_nbits<8){
+              if(extra_pos>=extra_end){ free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3; }
+              extra_acc|=(uint32_t)(*extra_pos++)<<extra_nbits; extra_nbits+=8;
+            }
+            int b=(int)(extra_acc&255); extra_acc>>=8; extra_nbits-=8;
+            v|=(long)(b&127)<<shift; shift+=7;
+            if(!(b&128)) break;
+            if(shift>28){ free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3; }
+          }
+          run=(int)(144+v);
+        } else {
+          while(extra_nbits<bits){
+            if(extra_pos>=extra_end){ free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3; }
+            extra_acc|=(uint32_t)(*extra_pos++)<<extra_nbits; extra_nbits+=8;
+          }
+          int v=(int)(extra_acc&((1u<<bits)-1));
+          extra_acc>>=bits; extra_nbits-=bits;
+          run=(rclass==16?16:(rclass==17?24:(rclass==18?32:(rclass==19?48:80))))+v;
+        }
+      }
+      if(lclass<=31) lit=lclass;
+      else if(lclass==37) lit=-1;
+      else {
+        int bits=(lclass<=33)?3:(lclass==34?4:(lclass==35?5:8));
+        while(extra_nbits<bits){
+          if(extra_pos>=extra_end){ free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3; }
+          extra_acc|=(uint32_t)(*extra_pos++)<<extra_nbits; extra_nbits+=8;
+        }
+        int v=(int)(extra_acc&((1u<<bits)-1));
+        extra_acc>>=bits; extra_nbits-=bits;
+        lit=(lclass==32?32:(lclass==33?40:(lclass==34?48:(lclass==35?64:96))))+v;
+      }
+      if(run>0){
+        if(llen+run>m){ free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3; }
+#if defined(__SSSE3__) && defined(__SSE4_1__)
+        uint8_t ch0=(uint8_t)_mm_extract_epi8(head,0);
+#else
+        uint8_t ch0=lst[0];
+#endif
+        counts[ch0]+=run;
+        memset(lidx+llen,ch0,(size_t)run);
+        llen+=run;
+      }
+      if(lit>=0){
+        int pp=lit;
+        if(pp<1||pp>=npresent||llen>=m){ free(fc);free(alias);free(assign);free(lidx);free(lfpack); return -3; }
+#if defined(__SSSE3__) && defined(__SSE4_1__)
+        if(pp<16){
+          head=_mm_shuffle_epi8(head,shufv[pp]);
+          uint8_t ch=(uint8_t)_mm_extract_epi8(head,0);
+          lidx[llen++]=ch;
+          counts[ch]++;
+        } else if(pp<32){
+          __m128i tmp=_mm_shuffle_epi8(head2,shufv[pp-16]);
+          int ch=_mm_extract_epi8(tmp,0);
+          __m128i cross=_mm_alignr_epi8(head2,head,15);
+          head2=_mm_blendv_epi8(cross,head2,blendm[pp-16]);
+          head=_mm_shuffle_epi8(head,shufv[15]);
+          head=_mm_insert_epi8(head,ch,0);
+          lidx[llen++]=(uint8_t)ch;
+          counts[ch]++;
+        } else {
+          _mm_storeu_si128((__m128i*)lst,head);
+          _mm_storeu_si128((__m128i*)(lst+16),head2);
+          uint8_t ch=lst[pp];
+          lidx[llen++]=ch;
+          counts[ch]++;
+          memmove(lst+1,lst,(size_t)pp); lst[0]=ch;
+          head=_mm_loadu_si128((const __m128i*)lst);
+          head2=_mm_loadu_si128((const __m128i*)(lst+16));
+        }
+#else
+        uint8_t ch=lst[pp];
+        lidx[llen++]=ch;
+        counts[ch]++;
+        memmove(lst+1,lst,(size_t)pp); lst[0]=ch;
+#endif
+      }
+    }
+  }
+  free(fc); free(alias); free(assign);
+  if(llen!=m){ free(lidx);free(lfpack); return -3; }
+  if(counts[0]!=1){ free(lidx);free(lfpack); return -3; }
+  int starts[257]; int run=0;
+  for(int v=0;v<npresent;v++){ starts[v]=run; run+=counts[v]; }
+  int occ[257]={0};
+  for(int i=0;i<m;i++){
+    int v=lidx[i];
+    int lf=starts[v]+occ[v]++;
+    lfpack[i]=((uint32_t)lf<<9)|(uint32_t)present[v];
+  }
+  free(lidx);
+  int chunk=(n+V11_CHAINS-1)/V11_CHAINS; if(chunk<1) chunk=1;
+  int idxs[V11_CHAINS]; int posp[V11_CHAINS]; int lens_c[V11_CHAINS];
+  for(int c=0;c<V11_CHAINS;c++){
+    int start=c*chunk; if(start>n) start=n;
+    int end=(c+1)*chunk; if(end>n) end=n;
+    posp[c]=end-1; lens_c[c]=end-start;
+    idxs[c]=(int)checkpoints[c];
+    if(idxs[c]<0||idxs[c]>=m){ free(lfpack); return -3; }
+  }
+  int minlen=lens_c[0];
+  for(int c=1;c<V11_CHAINS;c++) if(lens_c[c]<minlen) minlen=lens_c[c];
+  for(int step=0;step<minlen;step++){
+#if defined(__GNUC__)
+    for(int c=0;c<V11_CHAINS;c++)
+      __builtin_prefetch(&lfpack[idxs[c]],0,0);
+#endif
+    for(int c=0;c<V11_CHAINS;c++){
+      uint32_t e=lfpack[idxs[c]];
+      int v=(int)(e&511);
+      if(v<1){ free(lfpack); return -3; }
+      out[posp[c]--]=(uint8_t)(v-1);
+      idxs[c]=(int)(e>>9);
+#if defined(__GNUC__)
+      __builtin_prefetch(&lfpack[idxs[c]],0,0);
+#endif
+    }
+  }
+  for(int c=0;c<V11_CHAINS;c++){
+    for(int step=minlen;step<lens_c[c];step++){
+      uint32_t e=lfpack[idxs[c]];
+      int v=(int)(e&511);
+      if(v<1){ free(lfpack); return -3; }
+      out[posp[c]--]=(uint8_t)(v-1);
+      idxs[c]=(int)(e>>9);
+    }
+  }
+  free(lfpack);
+  return 0;
+}
+/* modes: 0 unified, 1 fused-bwt, 2 lzp-fused, 3 lz, 4 dict, 5 ctx-bwt
+   paths: 0 fused, 1 lz, 2 lzp+fused, 3 dict, 4 ctx10 */
+int mxna_encode_block_v11(const uint8_t*in,int n,uint8_t*out,int out_cap,
+                          int mode,const uint8_t*dict,int dlen,
+                          int dict_version,const uint8_t*dict_id){
+  if(n<=0){ if(out_cap<1) return -2; out[0]=0; return 1; }
+  if(mode==4){
+    if(dlen<=0) return -4;
+    return dict9_encode(in,n,dict,dlen,dict_id,dict_version,out,out_cap);
+  }
+  int need_lcp=(mode==0||mode==3);
+  int*sa=NULL; int*rankv=NULL; int*lcp=NULL;
+  if(v8_build_sa(in,n,&sa,&rankv,need_lcp?&lcp:NULL)!=0) return -1;
+  int rc;
+  if(mode==1||mode==5){
+    if(out_cap<1){ free(sa);free(rankv);free(lcp); return -2; }
+    if(mode==5){
+      rc=ctx10_encode(in,n,sa,rankv,out+1,out_cap-1);
+      if(rc>=0){ out[0]=4; rc+=1; }
+    } else {
+      rc=ft11_encode(in,n,sa,rankv,out+1,out_cap-1);
+      if(rc==-5){
+        rc=ctx10_encode(in,n,sa,rankv,out+1,out_cap-1);
+        if(rc>=0){ out[0]=4; rc+=1; }
+      } else if(rc>=0){ out[0]=0; rc+=1; }
+    }
+  } else if(mode==3){
+    rc=lz7_encode(in,n,sa,rankv,lcp,out,out_cap);
+  } else if(mode==2){
+    int tcap=2*n+64;
+    uint8_t*transformed=(uint8_t*)malloc((size_t)tcap);
+    if(!transformed){ free(sa);free(rankv);free(lcp); return -1; }
+    int tlen=lzp8_encode(in,n,transformed,tcap);
+    if(tlen<0){ free(transformed);free(sa);free(rankv);free(lcp); return tlen; }
+    int*tsa=NULL; int*trank=NULL;
+    if(v8_build_sa(transformed,tlen,&tsa,&trank,NULL)!=0){
+      free(transformed);free(sa);free(rankv);free(lcp); return -1;
+    }
+    if(out_cap<5){ free(transformed);free(tsa);free(trank);free(sa);free(rankv);free(lcp); return -2; }
+    rc=ft11_encode(transformed,tlen,tsa,trank,out+5,out_cap-5);
+    if(rc==-5){ rc=ctx10_encode(transformed,tlen,tsa,trank,out+5,out_cap-5);
+      if(rc>=0) tlen|=0x80000000; }
+    free(tsa); free(trank); free(transformed);
+    if(rc>=0){
+      out[0]=2;
+      out[1]=(uint8_t)(tlen&0xFF); out[2]=(uint8_t)((tlen>>8)&0xFF);
+      out[3]=(uint8_t)((tlen>>16)&0xFF); out[4]=(uint8_t)((tlen>>24)&0xFF);
+      rc+=5;
+    }
+  } else {
+    /* unified: fused primary; ctx actual-size candidate at small n
+       (peak-ratio preservation), dict/lzp/lz screens as v10 */
+    if(out_cap<1){ free(sa);free(rankv);free(lcp); return -2; }
+    rc=ft11_encode(in,n,sa,rankv,out+1,out_cap-1);
+    if(rc==-5){
+      rc=ctx10_encode(in,n,sa,rankv,out+1,out_cap-1);
+      if(rc>=0){ out[0]=4; rc+=1; }
+    } else if(rc>=0){ out[0]=0; rc+=1; }
+    if(rc>=0&&n<65536){
+      uint8_t*tmp=(uint8_t*)malloc((size_t)out_cap);
+      if(tmp){
+        int r=ctx10_encode(in,n,sa,rankv,tmp+1,out_cap-1);
+        if(r>=0&&r+1<rc){ tmp[0]=4; memcpy(out,tmp,(size_t)(r+1)); rc=r+1; }
+        free(tmp);
+      }
+    }
+    if(rc>=0&&dlen>0){
+      uint8_t*tmp=(uint8_t*)malloc((size_t)out_cap);
+      if(tmp){
+        int rd=dict9_encode(in,n,dict,dlen,dict_id,dict_version,tmp,out_cap);
+        if(rd>=0&&rd<rc){ memcpy(out,tmp,(size_t)rd); rc=rd; }
+        free(tmp);
+      }
+    }
+    if(rc>=0&&n>=32768){
+      int tcap=2*n+64;
+      uint8_t*transformed=(uint8_t*)malloc((size_t)tcap);
+      if(transformed){
+        int tlen=lzp8_encode(in,n,transformed,tcap);
+        if(tlen>=0&&(long)tlen*5<(long)n*4){
+          uint8_t*tmp=(uint8_t*)malloc((size_t)out_cap);
+          if(tmp){
+            int*tsa=NULL; int*trank=NULL;
+            if(v8_build_sa(transformed,tlen,&tsa,&trank,NULL)==0){
+              int r=ft11_encode(transformed,tlen,tsa,trank,tmp+5,
+                                out_cap-5);
+              int mark=0;
+              if(r==-5){ r=ctx10_encode(transformed,tlen,tsa,trank,tmp+5,
+                                       out_cap-5); mark=1; }
+              if(r>=0&&r+5<rc){
+                tmp[0]=2;
+                int tl2=mark?(tlen|0x80000000):tlen;
+                tmp[1]=(uint8_t)(tl2&0xFF);
+                tmp[2]=(uint8_t)((tl2>>8)&0xFF);
+                tmp[3]=(uint8_t)((tl2>>16)&0xFF);
+                tmp[4]=(uint8_t)((tl2>>24)&0xFF);
+                memcpy(out,tmp,(size_t)(r+5));
+                rc=r+5;
+              }
+              free(tsa); free(trank);
+            }
+            free(tmp);
+          }
+        }
+        free(transformed);
+      }
+    }
+    int mean_match=v7_sample_mean_match(n,sa,rankv,lcp);
+    if(rc>=0&&mean_match>24&&mean_match<=256&&(long)rc*4>=(long)n){
+      uint8_t*tmp=(uint8_t*)malloc((size_t)out_cap);
+      if(tmp){
+        int rl=lz7_encode(in,n,sa,rankv,lcp,tmp,out_cap);
+        if(rl>=0&&rl<rc){ memcpy(out,tmp,(size_t)rl); rc=rl; }
+        free(tmp);
+      }
+    }
+  }
+  free(sa); free(rankv); free(lcp);
+  return rc;
+}
+int mxna_decode_block_v11(const uint8_t*in,int in_len,uint8_t*out,
+                          int out_len,const uint8_t*dict,int dlen,
+                          int dict_version){
+  if(out_len<=0) return (in_len==1&&in[0]==0)?0:-3;
+  if(in_len<1) return -3;
+  if(in[0]==0) return ft11_decode(in+1,in_len-1,out,out_len);
+  if(in[0]==4) return ctx10_decode(in+1,in_len-1,out,out_len);
+  if(in[0]==1) return lz7_decode(in+1,in_len-1,out,out_len);
+  if(in[0]==2){
+    if(in_len<5) return -3;
+    int tlen=(int)((uint32_t)in[1]|((uint32_t)in[2]<<8)|
+                   ((uint32_t)in[3]<<16)|((uint32_t)in[4]<<24));
+    int tlen_raw=tlen&0x7FFFFFFF;
+    if(tlen_raw>2*out_len+64) return -3;
+    uint8_t*transformed=(uint8_t*)malloc((size_t)(tlen_raw>0?tlen_raw:1));
+    if(!transformed) return -1;
+    /* lzp payload may be fused or ctx (full-alphabet fallback):
+       fused payloads carry ntoks/extra/header fields; distinguish
+       by trying fused first is unsafe, so encoder marks ctx fallback
+       with path 2 + high bit of tlen */
+    int r;
+    if(tlen&0x80000000){
+      tlen&=0x7FFFFFFF;
+      if(tlen>2*out_len+64){ free(transformed); return -3; }
+      r=ctx10_decode(in+5,in_len-5,transformed,tlen);
+    } else {
+      r=ft11_decode(in+5,in_len-5,transformed,tlen);
+    }
     if(r==0) r=lzp8_decode(transformed,tlen,out,out_len);
     free(transformed);
     return r;

@@ -288,7 +288,7 @@ def run_benchmark(root=".") -> dict:
 def codec_parity_benchmark(corpus: bytes | None = None,
                            sizes=(8192, 65536, 262144, 1048576),
                            repeats=5) -> dict:
-    """Neural-arith v10 vs lzma6 basement (+lzma1/9e, zstd3/19, bz2-9) on identical real
+    """Neural-arith v11 vs lzma6 basement (+lzma1/9e, zstd3/19, bz2-9) on identical real
     inputs: ratio, encode/decode ms + MB/s (median, warmup), exactness,
     peak RSS. Corpus: MCA_X_BENCH_CORPUS file if set (e.g. SciFact
     text), else distinct repo docs+code+tests concatenated."""
@@ -296,7 +296,7 @@ def codec_parity_benchmark(corpus: bytes | None = None,
     import lzma as lzma_mod
     from . import (neural_arith2, neural_arith3, neural_arith4,
                   neural_arith6, neural_arith7, neural_arith8, neural_arith9,
-                  neural_arith10)
+                  neural_arith10, neural_arith11)
     source = "repo docs+code+tests (distinct)"
     if corpus is None and os.environ.get("MCA_X_BENCH_CORPUS"):
         with open(os.environ["MCA_X_BENCH_CORPUS"], "rb") as f:
@@ -327,6 +327,21 @@ def codec_parity_benchmark(corpus: bytes | None = None,
             rows.append({"size": size, "skipped": f"corpus only {len(corpus)} bytes"})
             continue
         contenders = [
+            ("neural-arith-v11-unified",
+             lambda d=data: neural_arith11.encode_v11(d, mode="unified")[0],
+             lambda c: neural_arith11.decode_v11(c)),
+            ("neural-arith-v11-bwt",
+             lambda d=data: neural_arith11.encode_v11(d, mode="bwt")[0],
+             lambda c: neural_arith11.decode_v11(c)),
+            ("neural-arith-v11-lzp-bwt",
+             lambda d=data: neural_arith11.encode_v11(d, mode="lzp-bwt")[0],
+             lambda c: neural_arith11.decode_v11(c)),
+            ("neural-arith-v11-lz",
+             lambda d=data: neural_arith11.encode_v11(d, mode="lz")[0],
+             lambda c: neural_arith11.decode_v11(c)),
+            ("neural-arith-v11-ctx",
+             lambda d=data: neural_arith11.encode_v11(d, mode="ctx")[0],
+             lambda c: neural_arith11.decode_v11(c)),
             ("neural-arith-v10-unified",
              lambda d=data: neural_arith10.encode_v10(d, mode="unified")[0],
              lambda c: neural_arith10.decode_v10(c)),

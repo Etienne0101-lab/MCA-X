@@ -197,3 +197,13 @@ clusters; docs ratio +1.59/+2.35% vs lzma6 (was ~-0.1%),
 SciFact +3.66/+6.03/+8.67%, encode 2.0-2.8x, decode medians
 below 1.25x this round. Cyclic dictionary priming converges
 ~-9% cumulative. Gate not broad; ARCHIVAL stays lzma; 0.14.0.
+
+## v0.15.0 — fused-ctx BWT v11 decode lever + peak preservation (2026-12-26)
+Profiled v10 decode (MTF 38%, rANS 34%, LF walk 14%, LF build
+10%, header 4%). Native ctx decoder sped up in place (fused
+window decode+expansion, SIMD MTF head, uint8 L); v11 fused
+tokens (finer classes, entropy-coded header, 14-bit rANS,
+two-level alias) match ctx ratio within 0.01-0.11% at 256 KB
+with decode medians around 1.25x lzma6 (VM variance). Ctx path
+preserved as explicit mode + actual-size candidate <64 KB.
+Gate not broad; ARCHIVAL stays lzma; 0.15.0.

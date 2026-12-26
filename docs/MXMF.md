@@ -65,15 +65,15 @@ tested).
 Real codecs: identity, zlib, gzip, bz2, lzma, structured-json (columnar
 transform, byte-exact), delta, zstd (extra or system binary), openzl
 (optional extra; in production image by default), neural-arith
-v10 entropy-minimized ctx-BWT (entropy-coded header, tuned
-clusters) + screened LZP/LZ + dictionary-primed LZ + legacy
-v9-v3 modes (experimental-archival, explicit request only,
-never profile-selected; lzma6 is the basement benchmark —
-encode 2.0-2.8x, SciFact ratio +3.66/+6.03/+8.67%, docs ratio
-+1.59/+2.35% at 64/256 KB, superiority gate
-(ratio+3%/encode 1.5x/decode 1.25x) not passed broadly cold,
-so ARCHIVAL stays lzma, see BENCHMARKS.md v0.14.0 and
-docs/AUTOPOIETIC_CODEC.md),
+v11 fused-ctx BWT (fused tokens, entropy-coded header, 14-bit
+rANS) + ctx-BWT peak-ratio path + screened LZP/LZ +
+dictionary-primed LZ + legacy v10-v3 modes
+(experimental-archival; lzma6 is the basement benchmark —
+encode 2.4-3.4x, SciFact ratio +3.21/+5.95/+8.79%, docs ratio
++2.37% at 256 KB, decode medians around 1.25x at 256 KB,
+superiority gate (ratio+3%/encode 1.5x/decode 1.25x) not
+passed broadly cold, so ARCHIVAL stays lzma, see
+BENCHMARKS.md v0.15.0 and docs/AUTOPOIETIC_CODEC.md),
 vector-quant (lossy, derivatives only). Each declares
 licence, data types, lossiness, platforms, hardware, complexity,
 reconstruction needs, limitations, compatibility. Policy: exact

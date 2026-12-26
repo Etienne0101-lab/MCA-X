@@ -1016,3 +1016,66 @@ docs +1.59/+2.35% (blocker narrowed, not cleared); encode
 >=1.5x everywhere >=64 KB; decode >=1.25x nowhere in this
 round's medians. Gate not broad; ARCHIVAL stays lzma; v0.14.0
 not 1.0.0.
+
+## v0.15.0 — fused-ctx BWT v11 decode lever + peak preservation (2026-12-26)
+
+Profile first (instrumented v10 ctx decode, 256 KB, both corpora):
+inverse-MTF expansion ~38%, rANS symbols ~34%, LF walk ~14%,
+LF build ~10%, header decode ~4%, alias/setup ~2%.
+
+Mechanisms kept (ablation, interleaved same-process A/B):
+- Native ctx decoder in place (format unchanged): fused
+  per-window rANS+expansion, packed freq/cum, 32-byte SIMD MTF
+  head, uint8 L + memset runs: ctx decode 35-37 -> 44-47 MB/s
+  at 256 KB. Legacy decoder retained for full-alphabet segments.
+- Fused tokens with finer classes (run exact <=15, literal
+  exact <=31) + factorized clustered tables in entropy-coded
+  header: token count 0.61 -> 0.39/byte.
+- 14-bit rANS precision: at 12-bit, freq-floor waste over the
+  836-token alphabet cost ~2.5% ratio vs ctx; at 14-bit fused
+  bytes match ctx within 0.01-0.11% at 256 KB.
+- Two-level alias (4096 coarse + adjust): +~4% decode at 256 KB.
+- rc/lc lookup tables + prefetch-next LF walk: +2-4% decode.
+Dropped by measurement: LF chains 4/16/32 (8 optimal, more =
+prefetch/cache thrash), 16 rANS streams (slower +64 B), extra-bit
+class tables (slower), 13-bit precision (ratio/decode worse).
+
+Margins vs lzma6 basement (median-of-9, warmup, exact verified;
+docs corpus = repo docs+code+tests distinct, SciFact title+text;
+shared-CPU VM — decode medians vary run to run, ranges given
+where repeated):
+
+| corpus/size | v11 unified bytes | ratio vs lzma6 | encode | decode |
+|---|---:|---:|---:|---:|
+| docs 8 KB | 4,065 | -3.57% | 1.40x | 0.66x |
+| docs 64 KB | 23,043 | +0.92% | 1.77-2.20x | 0.97-1.33x |
+| docs 256 KB | 75,533 | +2.37% | 2.51-2.62x | 1.19-1.43x |
+| docs 1 MB | 207,395 | -0.83% | 3.09-3.15x | 0.85-0.90x |
+| SciFact 8 KB | 3,481 | -4.05% | 1.47-1.88x | 0.57-0.60x |
+| SciFact 64 KB | 21,408 | +3.21% | 2.39x | 1.18-1.20x |
+| SciFact 256 KB | 75,171 | +5.95% | 2.47-2.59x | 1.16-1.17x |
+| SciFact 1 MB | 261,742 | +8.79% | 3.09-3.37x | 0.97-1.00x |
+
+Ceiling context: bz2-9 ratio still ahead on docs 64 KB
+(+2.12%) and SciFact 64 KB (+4.16%), beaten at SciFact
+256 KB/1 MB; zstd19 ratio below v11 at >=64 KB, decode far
+faster (600+ MB/s class); lzma9e ~= lzma6 ratio, slower encode.
+
+Peak-vs-current (Stephen peak-preservation directive):
+| metric | historical peak | v0.15.0 | status |
+|---|---|---|---|
+| decode @256 KB | 1.41-1.43x (v0.13, min-of-15) | medians 1.16-1.43x docs / 1.16-1.17x SciFact; interleaved min 52-54 MB/s (~1.3x) | around peak, VM-variance bound; fused + ctx-fast paths both preserved |
+| encode | 2.0-3.3x | 2.4-3.4x unified (fused-only mode higher) | maintained |
+| ratio docs 256 KB | +2.35% (v0.14) | +2.37% unified, ctx mode +2.38% | maintained |
+| ratio SciFact 1 MB | +8.67% (v0.14) | +8.79% | exceeded |
+| load | ~105 req/s p50 115 ms | 97.6 req/s p50 123 ms p95 248 ms, 0 errors (16x25) | within VM variance |
+| startup/RSS | 0.29 s / 35 MB | import 0.19 s / RSS 22 MB | maintained |
+| cyclic dictionary | ~-9.6% cumulative | unchanged fabric path, dictionary screen preserved | maintained |
+| dictionary held-out | -15.7% stored bytes | unchanged dict path | maintained |
+
+Superiority verdict: ratio >=+3% at SciFact >=64 KB only;
+encode >=1.5x everywhere >=64 KB; decode >=1.25x at 256 KB in
+some runs, not robustly on this shared-CPU VM. Gate not broad;
+ARCHIVAL stays lzma; v0.15.0 not 1.0.0. Next levers: LF
+build/walk redesign (jump pointers retuned), header renorm
+interval, thread-parallel segment decode as reported bonus.

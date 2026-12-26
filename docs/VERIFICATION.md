@@ -203,3 +203,14 @@ unchanged.
   codec registry, corruption refusal, dictionary priming +
   missing/mismatched refusal, cyclic convergence, gate v10
   rows (tests/test_neural_arith_v10.py, 9 tests).
+
+- v0.15.0 neural-arith v11: exact round-trips all modes
+  (unified/bwt/lzp-bwt/lz/ctx/dict) incl. full-alphabet ctx
+  fallback, native bit-exact with Python reference, legacy
+  v10 stream decode via registry, corruption refused (native
+  + reference), dictionary priming/refusal, parallel=serial
+  multi-block, unified small-input actual-size selection.
+  Load smoke re-measured: 16 clients x 25 = 400 reasoning
+  queries, 0 errors, p50 123 ms, p95 248 ms, 97.6 req/s
+  (peak ~105 req/s p50 115 ms; shared-CPU variance). Import
+  startup 0.19 s, RSS 22 MB.

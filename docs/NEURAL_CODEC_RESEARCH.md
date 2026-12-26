@@ -550,3 +550,22 @@ mixture, substring substitution, finer path choice, PPM, quanta
 capping, selector Viterbi smoothing, jump pointers on ctx path.
 Entropy cannot be eliminated; redundancy vs conditional-entropy
 estimates is the metric (BENCHMARKS.md v0.14.0).
+
+## v0.15.0 fused-ctx: freq-floor waste and the decode wall
+
+Fused tokens cut entropy symbols 0.61 -> 0.39/byte, but at
+12-bit rANS precision the 836-token alphabet's freq floor
+(min freq 1 per token) wastes 836/4096 = 20% of probability
+mass, costing ~2.5% ratio vs ctx symbols (measured). 14-bit
+precision cuts the waste to 5% and fused bytes match ctx
+within 0.01-0.11% at 256 KB while keeping the token-count
+decode advantage. Two-level alias (4096 coarse entries +
+cum adjust) avoids the 14-bit alias build/cache cost
+(+~4% decode measured). Finer run/literal classes (exact
+<=15 / <=31) shrink raw extra bits ~60% vs v9 classes;
+factorized tables in the entropy-coded header remove v9's
+raw table/selector overhead. Remaining decode shares:
+fused rANS+expansion ~60%, LF build ~14%, LF walk ~16%,
+header ~4%, alias/setup ~3% (256 KB). LF chain count 8 is
+optimal measured (4/16/32 all slower: ILP vs prefetch/cache
+thrash); 16 rANS streams slower than 8.

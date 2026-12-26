@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.15.0 — Fused-ctx BWT v11 decode lever + peak preservation (2026-12-26)
+- Stephen directives: parallel inverse-MTF keeping ctx ratio;
+  peak performance maintained/restored throughout (no metric
+  regresses below historical peak without measured justification
+  + preserved peak path).
+- Profile (v10 decode, 256 KB): inverse-MTF expansion 38%,
+  rANS symbols 34%, LF walk 14%, LF build 10%, header 4%.
+- Native ctx decoder sped up in place (format/bytes unchanged,
+  legacy v10 streams decode faster): fused per-window
+  rANS+expansion, packed freq/cum, 32-byte SIMD MTF head
+  (SSSE3 shuffle + SSE4.1 extract, scalar fallback), uint8 L +
+  memset runs, prefetch-next LF walk. Legacy decoder retained
+  for full-alphabet segments.
+- v11 fused-ctx BWT: fused (zero-run, literal) tokens
+  (~0.39/byte) with finer classes than v9 (run exact <=15,
+  literal exact <=31; raw extra bits ~60% smaller), factorized
+  clustered CDF tables in the v10 entropy-coded header, 14-bit
+  rANS precision (freq-floor waste over 836-token alphabet
+  20% -> 5% of mass; measured ratio leak at 12-bit), two-level
+  alias decode, rc/lc tables. Dropped by measurement: 16/32/4
+  LF chains (8 optimal), 16 rANS streams, extra-bit class
+  tables, 13-bit precision.
+- Peak preservation: ctx-BWT path = segment path 4 + explicit
+  `ctx` mode; unified actual-size fused-vs-ctx below 64 KB,
+  dict/LZP/LZ screens unchanged; path recorded in metadata.
+- Measured (median-of-9, shared-CPU VM, run variance large):
+  docs 256 KB ratio +2.37% vs lzma6 (ctx peak +2.38%, loss
+  0.01%), SciFact 256 KB +5.95% (ctx +6.07%, loss 0.11%),
+  SciFact 1 MB +8.79% (peak exceeded); encode 2.4-3.4x;
+  decode medians at 256 KB 1.16-1.43x across runs (around the
+  1.25x mark, not robustly above on this VM). Superiority gate
+  still not broad (docs ratio <+3%, 8 KB overhead, docs 1 MB);
+  ARCHIVAL stays lzma; version 0.15.0 honestly.
+- Registry default v11; unified-v10/bwt-v10/... legacy modes;
+  v1-v10 streams decodable; benchmark + gate recognize v11.
+
 ## 0.14.0 — Entropy-minimized ctx-BWT v10 + cyclic logic (2026-12-26)
 - Honest frame: source entropy cannot be eliminated; lossless
   coding is lower-bounded by conditional entropy. Goal =
