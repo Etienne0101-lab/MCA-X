@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.13.0 — Decode-wall round + CI zero-dep root-cause fix (2026-12-26)
+- Decoder-only v9 ft-BWT optimizations (format/ratio unchanged,
+  legacy streams decode faster): 32-bit packed rANS alias, uint8
+  L array + memset zero-runs, 4-step LF jump pointers, block-
+  fused rANS+expansion. Decode vs lzma6: docs 256 KB 1.41x,
+  SciFact 256 KB 1.43x, SciFact 1 MB 1.24x (was 0.90-1.09x).
+  Superiority gate still not broad (docs ratio ~0%); ARCHIVAL
+  stays lzma.
+- CI zero-dependency failure root cause: numpy absence, not
+  Python 3.11. Pure-Python KVTC pca_basis returned eigenvalues
+  unsorted when numpy eigh unavailable (reproduced Python
+  3.11.18 + CI=true + no native/numpy: 1 failure). Fixed with
+  sign-insensitive power-iteration convergence and explicit
+  descending eigenpair sort. No workflow change needed.
+
 ## 0.12.2 — Zero-dependency CI test fix (2026-12-26)
 - Root cause of CI test-job failure (run 51986496830, reproduced
   locally without native accelerator): (1) stale version assertion

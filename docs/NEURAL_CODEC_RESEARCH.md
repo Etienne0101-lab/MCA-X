@@ -526,3 +526,14 @@ already captures redundancy; -1.5..+0.5%), substring-only
 dictionary (weak vs BWT; excerpt antibodies win, -15.7%
 held-out). Fused-token entropy: run/literal near-independent,
 factorized tables lose 0.4-0.6% vs v8 joint symbols.
+
+## v0.13.0 decode-wall: jump pointers over LF chain
+
+Inverse BWT is a dependent-load chain; interleaving 16 checkpoint
+chains hides latency but each step still costs a random load.
+Composing the LF permutation with itself (jump pointers, as in
+pointer-jumping / list-ranking parallel algorithms) trades a
+sequential-write build pass for 4 output bytes per walk load.
+Measured profile shares and ablations in BENCHMARKS.md v0.13.0.
+No format change: checkpoints, tokens, and ratio untouched, so
+legacy streams decode faster with the new decoder.

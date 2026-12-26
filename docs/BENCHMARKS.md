@@ -894,3 +894,36 @@ verified incl. mxmf_dictionaries (1) / entries (118) / objects (6)
 after dictionary training. Docker build/run proof boundary: no
 Docker in dev VM; image/compose/APK proofs run in CI after
 Stephen pastes the final workflow.
+
+## v0.13.0 — decode-wall round (decoder-only, format unchanged)
+
+Profile first (instrumented native ft9_decode, docs 256 KB,
+~5.5 ms total): setup/alias 0.14 ms, rANS symbols 1.36 ms (25%),
+fused expansion/inverse-MTF 2.03 ms (37%), LF build 0.66 ms
+(12%), LF walk 1.34 ms (24%). SciFact 1 MB similar shares.
+
+Shipped (all decoder-only; encoded bytes and ratio identical):
+32-bit packed rANS alias (neutral alone), uint8 L array when
+alphabet <=256 + memset zero-runs (+3-6% decode), 2-step then
+4-step LF jump pointers (walk loads once per 4 output bytes;
+largest single win), block-fused rANS+expansion per window.
+Dropped by measurement: jump-build prefetch (hurt/noise).
+
+Measured (min-of-15 decode, this VM, unified vs lzma6):
+docs 64 KB dec 49.1 vs 30.2 MB/s (1.63x), 256 KB 52.3 vs 37.1
+(1.41x), 1 MB 63.2 vs 56.0 (1.13x); SciFact 64 KB 52.6 vs 33.1
+(1.59x), 256 KB 53.8 vs 37.5 (1.43x), 1 MB 53.5 vs 43.1
+(1.24x). Decode target >=1.25x met at 256 KB both corpora,
+near at SciFact 1 MB; 8 KB still below (fixed overhead, lzma
+decode fastest at small sizes). Encode unchanged 2.1-3.3x.
+Ratio unchanged: docs ~0%, SciFact +2.6/+4.6/+7.2%.
+Superiority gate still not broad (docs ratio), ARCHIVAL stays
+lzma, version 0.13.0 not 1.0.0.
+
+CI fix (separate): zero-dependency test job failure root cause
+was numpy absence, not Python 3.11 — pure-Python KVTC power
+iteration returned eigenvalues unsorted (numpy eigh path sorted).
+Reproduced with Python 3.11.18, CI=true, no native, no numpy:
+1 failure (test_pca_and_bit_allocation_invariants). Fixed:
+sign-insensitive power-iteration convergence + explicit
+descending sort of eigenpairs in pca_basis zero-dep path.

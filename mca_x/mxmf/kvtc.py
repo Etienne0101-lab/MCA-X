@@ -101,7 +101,10 @@ def pca_basis(rows, rank=None, energy=0.999, iterations=200):
             if nw < 1e-14:
                 break
             w = [x / nw for x in w]
-            if _norm([a - b for a, b in zip(w, v)]) < 1e-12:
+            # Sign-insensitive convergence: power iteration may flip
+            # sign each step (negative residual eigenvalue), which a
+            # plain ||w-v|| check never accepts.
+            if abs(sum(a * b for a, b in zip(w, v))) > 1.0 - 1e-12:
                 v = w
                 break
             v = w
@@ -120,6 +123,13 @@ def pca_basis(rows, rank=None, energy=0.999, iterations=200):
                 residual[i][j] -= lam * v[i] * v[j]
         if rank is None and total_var > 0 and captured / total_var >= energy:
             break
+    # Deflated power iteration is descending only when every component
+    # fully converges; enforce the documented sorted contract exactly
+    # (zero-dependency path: no numpy eigh to sort for us).
+    order = sorted(range(len(eigenvalues)),
+                   key=lambda i: -eigenvalues[i])
+    components = [components[i] for i in order]
+    eigenvalues = [eigenvalues[i] for i in order]
     return mean, components, eigenvalues
 
 

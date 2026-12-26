@@ -42,6 +42,17 @@ class FusedTokenTests(unittest.TestCase):
                 self.assertEqual(enc, enc_ref, mode)
                 self.assertEqual(v9.decode_v9(enc), data)
 
+    def test_native_jump_walk_remainder_sizes(self):
+        # v0.13.0 decoder: 4-step LF jump walk + remainder steps;
+        # exercise chain lengths mod 4 and tiny inputs natively.
+        if not v9.native_status().get("available"):
+            self.skipTest("native accelerator not built")
+        for n in (1, 2, 3, 4, 5, 15, 16, 17, 63, 64, 65, 100,
+                  1000, 4097, 65537):
+            data = (CORPUS * 3)[:n]
+            enc, _ = v9.encode_v9(data, mode="bwt")
+            self.assertEqual(v9.decode_v9(enc), data, n)
+
     def test_legacy_v8_stream_decodes_via_codec(self):
         data = CORPUS[:16384]
         enc, _ = v8.encode_v8(data)

@@ -4231,7 +4231,7 @@ static int ft9_decode(const uint8_t*in,int in_len,uint8_t*out,int out_len){
   if(p+table_bytes+sel_bytes>in_len) return -3;
   uint16_t*freq=(uint16_t*)malloc((size_t)K*V9_ALPHA*sizeof(uint16_t));
   uint16_t*cum=(uint16_t*)malloc((size_t)K*(V9_ALPHA+1)*sizeof(uint16_t));
-  uint64_t*alias=(uint64_t*)malloc((size_t)K*4096*sizeof(uint64_t));
+  uint32_t*alias=(uint32_t*)malloc((size_t)K*4096*sizeof(uint32_t));
   uint8_t*assign=(uint8_t*)malloc((size_t)(nwin>0?nwin:1));
   if(!freq||!cum||!alias||!assign){
     free(freq);free(cum);free(alias);free(assign); return -1;
@@ -4254,12 +4254,12 @@ static int ft9_decode(const uint8_t*in,int in_len,uint8_t*out,int out_len){
       v9_freq_from_weights(w,V9_ALPHA,freq+k*V9_ALPHA,cum+k*(V9_ALPHA+1));
       const uint16_t*cu=cum+k*(V9_ALPHA+1);
       const uint16_t*fr=freq+k*V9_ALPHA;
-      uint64_t*al=alias+k*4096;
+      uint32_t*al=alias+k*4096;
+      (void)fr;
       int sym=0;
       for(int slot=0;slot<4096;slot++){
         while(sym+1<V9_ALPHA&&cu[sym+1]<=slot) sym++;
-        al[slot]=(uint64_t)sym|((uint64_t)fr[sym]<<9)|
-                 ((uint64_t)cu[sym]<<22);
+        al[slot]=(uint32_t)sym|((uint32_t)cu[sym]<<9);
       }
     }
     free(qt);
@@ -4293,8 +4293,12 @@ static int ft9_decode(const uint8_t*in,int in_len,uint8_t*out,int out_len){
     for(int i=0;i<V9_ALPHA;i++){ rc_of[i]=(uint8_t)(i/V9_NLC); lc_of[i]=(uint8_t)(i%V9_NLC); }
     rc_ready=1;
   }
-  uint16_t*lidx=(uint16_t*)malloc((size_t)m*sizeof(uint16_t));
-  if(!lidx){ free(freq);free(cum);free(alias);free(assign); return -1; }
+  /* uint8 L array when alphabet fits (usual): half the memory
+     traffic in expansion writes + LF-build reads. */
+  int use8 = npresent<=256;
+  uint16_t*lidx=use8?NULL:(uint16_t*)malloc((size_t)m*sizeof(uint16_t));
+  uint8_t*lidx8=use8?(uint8_t*)malloc((size_t)m):NULL;
+  if(use8?!lidx8:!lidx){ free(freq);free(cum);free(alias);free(assign); return -1; }
   int counts[257]={0};
   int llen=0;
   uint8_t lst[257];
@@ -4314,16 +4318,18 @@ static int ft9_decode(const uint8_t*in,int in_len,uint8_t*out,int out_len){
   int wshift=(W==32?5:(W==64?6:(W==128?7:8)));
   /* pass 1: rANS symbols only (8 independent streams, ILP) */
   uint16_t*syms=(uint16_t*)malloc((size_t)(ntoks>0?ntoks:1)*sizeof(uint16_t));
-  if(!syms){ free(freq);free(cum);free(alias);free(assign);free(lidx); return -1; }
+  if(!syms){ free(freq);free(cum);free(alias);free(assign);free(lidx);free(lidx8); return -1; }
   for(int w0=0;w0<ntoks;w0+=W){
-    const uint64_t*al=alias+(size_t)assign[w0>>wshift]*4096;
+    const uint32_t*al=alias+(size_t)assign[w0>>wshift]*4096;
+    const uint16_t*fr=freq+(size_t)assign[w0>>wshift]*V9_ALPHA;
     int wend=w0+W; if(wend>ntoks) wend=ntoks;
     for(int i=w0;i<wend;i++){
       int s=i&(V7_STREAMS-1);
       uint32_t x=dec.state[s];
-      uint64_t e=al[x&4095];
-      syms[i]=(uint16_t)(e&511);
-      x=(uint32_t)((e>>9)&8191)*(x>>12)+((x&4095)-(uint32_t)(e>>22));
+      uint32_t e=al[x&4095];
+      int sy=(int)(e&511);
+      syms[i]=(uint16_t)sy;
+      x=(uint32_t)fr[sy]*(x>>12)+((x&4095)-(e>>9));
       if(x<V5_L){
         x=(x<<8)|(uint32_t)(dec.spos[s]<dec.slen[s]?dec.streams[s][dec.spos[s]]:0);
         dec.spos[s]++;
@@ -4334,10 +4340,8 @@ static int ft9_decode(const uint8_t*in,int in_len,uint8_t*out,int out_len){
       }
       dec.state[s]=x;
     }
-  }
-  free(freq); free(cum); free(alias); free(assign);
-  /* pass 2: fused expansion (extra bits + inverse MTF) */
-  for(int i=0;i<ntoks;i++){
+    /* expand this window while symbols are cache-hot */
+    for(int i=w0;i<wend;i++){
     int sym=syms[i];
     int rclass=rc_of[sym], lclass=lc_of[sym];
     int run, lit;
@@ -4403,15 +4407,19 @@ static int ft9_decode(const uint8_t*in,int in_len,uint8_t*out,int out_len){
     if(run>0){
       int ch0=lst16?lstw[0]:lst[0];
       counts[ch0]+=run;
-      uint16_t pat=(uint16_t)ch0;
-      int t=0;
-      for(;t+8<=run;t+=8){
-        lidx[llen+t]=pat; lidx[llen+t+1]=pat;
-        lidx[llen+t+2]=pat; lidx[llen+t+3]=pat;
-        lidx[llen+t+4]=pat; lidx[llen+t+5]=pat;
-        lidx[llen+t+6]=pat; lidx[llen+t+7]=pat;
+      if(use8){
+        memset(lidx8+llen,ch0,(size_t)run);
+      } else {
+        uint16_t pat=(uint16_t)ch0;
+        int t=0;
+        for(;t+8<=run;t+=8){
+          lidx[llen+t]=pat; lidx[llen+t+1]=pat;
+          lidx[llen+t+2]=pat; lidx[llen+t+3]=pat;
+          lidx[llen+t+4]=pat; lidx[llen+t+5]=pat;
+          lidx[llen+t+6]=pat; lidx[llen+t+7]=pat;
+        }
+        for(;t<run;t++) lidx[llen+t]=pat;
       }
-      for(;t<run;t++) lidx[llen+t]=pat;
       llen+=run;
     }
     if(lit>=0){
@@ -4432,25 +4440,36 @@ static int ft9_decode(const uint8_t*in,int in_len,uint8_t*out,int out_len){
         memmove(lst+1,lst,(size_t)lit); lst[0]=(uint8_t)ch;
 #endif
       }
-      lidx[llen++]=(uint16_t)ch;
+      if(use8) lidx8[llen++]=(uint8_t)ch; else lidx[llen++]=(uint16_t)ch;
       counts[ch]++;
     }
+    }
+    if(rc) break;
   }
+  free(freq); free(cum); free(alias); free(assign);
   free(syms);
-  if(rc!=0){ free(lidx); return rc; }
-  if(llen!=m){ free(lidx); return -3; }
-  if(counts[0]!=1){ free(lidx); return -3; }
+  if(rc!=0){ free(lidx); free(lidx8); return rc; }
+  if(llen!=m){ free(lidx); free(lidx8); return -3; }
+  if(counts[0]!=1){ free(lidx); free(lidx8); return -3; }
   int starts[257]; int run_acc=0;
   for(int v=0;v<npresent;v++){ starts[v]=run_acc; run_acc+=counts[v]; }
   uint32_t*lfpack=(uint32_t*)malloc((size_t)m*sizeof(uint32_t));
-  if(!lfpack){ free(lidx); return -1; }
+  if(!lfpack){ free(lidx); free(lidx8); return -1; }
   int occ[257]={0};
-  for(int i=0;i<m;i++){
-    int v=lidx[i];
-    int lf=starts[v]+occ[v]++;
-    lfpack[i]=((uint32_t)lf<<9)|(uint32_t)present[v];
+  if(use8){
+    for(int i=0;i<m;i++){
+      int v=lidx8[i];
+      int lf=starts[v]+occ[v]++;
+      lfpack[i]=((uint32_t)lf<<9)|(uint32_t)present[v];
+    }
+  } else {
+    for(int i=0;i<m;i++){
+      int v=lidx[i];
+      int lf=starts[v]+occ[v]++;
+      lfpack[i]=((uint32_t)lf<<9)|(uint32_t)present[v];
+    }
   }
-  free(lidx);
+  free(lidx); free(lidx8);
   int chunk=(n+V9_CHAINS-1)/V9_CHAINS; if(chunk<1) chunk=1;
   int idxs[V9_CHAINS]; int posp[V9_CHAINS]; int lens_c[V9_CHAINS];
   int maxlen=0;
@@ -4462,21 +4481,61 @@ static int ft9_decode(const uint8_t*in,int in_len,uint8_t*out,int out_len){
     idxs[c]=(int)checkpoints[c];
     if(idxs[c]<0||idxs[c]>=m){ free(lfpack); return -3; }
   }
-  for(int step=0;step<maxlen;step++){
-#if defined(__GNUC__)
-    for(int c=0;c<V9_CHAINS;c++)
-      if(step<lens_c[c]) __builtin_prefetch(&lfpack[idxs[c]],0,0);
-#endif
-    for(int c=0;c<V9_CHAINS;c++){
-      if(step>=lens_c[c]) continue;
+  /* 2-step jump pointers: jump[i] packs (lf2, v, v2) so the walk
+     loads once per two output bytes; build is sequential-write. */
+  uint64_t*jump=(uint64_t*)malloc((size_t)m*sizeof(uint64_t));
+  if(!jump){ free(lfpack); return -1; }
+  for(int i=0;i<m;i++){
+    uint32_t e=lfpack[i];
+    uint32_t e2=lfpack[e>>9];
+    jump[i]=(uint64_t)(e&511)|((uint64_t)(e2&511)<<9)|
+            ((uint64_t)(e>>9)<<18)|((uint64_t)(e2>>9)<<41);
+  }
+  /* 4-step jump: compose jump2 with itself into jump4 array;
+     lfpack retained for remainder steps. */
+  uint64_t*jump4=(uint64_t*)malloc((size_t)m*sizeof(uint64_t));
+  if(!jump4){ free(lfpack); free(jump); return -1; }
+  for(int i=0;i<m;i++){
+    uint64_t j=jump[i];
+    uint64_t j2=jump[j>>41];
+    jump4[i]=(j&0x3FFFFULL)|((j2&0x3FFFFULL)<<18)|((j2>>41)<<36);
+  }
+  free(jump); jump=jump4;
+  /* remainder steps first via lfpack single steps */
+  for(int c=0;c<V9_CHAINS;c++){
+    int rem=lens_c[c]&3;
+    for(int q=0;q<rem;q++){
       uint32_t e=lfpack[idxs[c]];
       int v=(int)(e&511);
-      if(v<1){ free(lfpack); return -3; }
+      if(v<1){ free(jump); free(lfpack); return -3; }
       out[posp[c]--]=(uint8_t)(v-1);
       idxs[c]=(int)(e>>9);
     }
+    lens_c[c]-=rem;
   }
   free(lfpack);
+  int maxquads=0;
+  for(int c=0;c<V9_CHAINS;c++) if(lens_c[c]/4>maxquads) maxquads=lens_c[c]/4;
+  for(int step=0;step<maxquads;step++){
+#if defined(__GNUC__)
+    for(int c=0;c<V9_CHAINS;c++)
+      if(step*4<lens_c[c]) __builtin_prefetch(&jump[idxs[c]],0,0);
+#endif
+    for(int c=0;c<V9_CHAINS;c++){
+      if(step*4>=lens_c[c]) continue;
+      uint64_t e=jump[idxs[c]];
+      int v=(int)(e&511), v2=(int)((e>>9)&511);
+      int v3=(int)((e>>18)&511), v4=(int)((e>>27)&511);
+      if(v<1||v2<1||v3<1||v4<1){ free(jump); return -3; }
+      out[posp[c]]=(uint8_t)(v-1);
+      out[posp[c]-1]=(uint8_t)(v2-1);
+      out[posp[c]-2]=(uint8_t)(v3-1);
+      out[posp[c]-3]=(uint8_t)(v4-1);
+      posp[c]-=4;
+      idxs[c]=(int)(e>>36);
+    }
+  }
+  free(jump);
   return 0;
 }
 /* ---- dictionary-primed LZ (immune memory) ---- */
