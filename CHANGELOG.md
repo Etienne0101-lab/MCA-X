@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.7.0 — Neural-arith v3/v4/v5: optimal parser + CaSPAC decode parity (2026-12-25)
+- Price-based optimal parser: DP shortest-path over literal/match/
+  rep tokens, prices (1/256 bit, integer log) from a frozen
+  snapshot of the adaptive tables refreshed every 4 KiB segment +
+  EMA literal class prices measured from actual literal bit costs;
+  rep-state carried on the best path per position. Fast greedy
+  price-scored mode shares the grammar (Pareto frontier, below).
+- Grammar v3: tiered length coder, LZMA-style pos-slot offset
+  coding with length-class slot contexts + aligned low-4 bits,
+  state x pos-state x prev-byte flag contexts, rate-5 adaptive
+  tables, hash6+hash4 match finding with aggressive adaptive
+  chain breaks, mixer order-4/sparse-6 tables dropped (A/B
+  ratio-neutral). A/B-rejected: hash3 short matches, short-rep,
+  candidate reuse, DP length subsets, segments >4 KiB.
+- Measured (median of 5, exact verified; BENCHMARKS.md): optimal
+  ratio >= lzma preset 6 on SciFact at 8 KB/64 KB/256 KB/1 MB
+  (2.457/2.991/3.322/3.685 vs 2.453/2.966/3.291/3.683) and
+  essentially tied on repo docs corpus (2.752 vs 2.747 at 64 KB,
+  3.725 vs 3.726 at 256 KB), but encodes ~1.5-2.2x slower than
+  lzma6; fast mode encodes at/above lzma6 speed at 64 KB+ with
+  ratio 2-6% below. Joint gate (ratio >= lzma6 AND encode <=
+  lzma6) therefore NOT passed broadly: ARCHIVAL stays lzma,
+  neural-arith optimal is the named candidate, explicit-request
+  only. Decode improved vs v2 but far slower than lzma decode.
+- CaSPAC (Causal Snapshot-Priced Adaptive-Correction), devised
+  to mitigate frozen-snapshot ratio loss + optimal-parse encode
+  loss: encoder-only causal price snapshots (zero stored bytes,
+  coding model keeps adapting), EMA literal-price correction,
+  causal CDF snapshots for rANS (previous-segment counts,
+  decoder recounts — zero snapshot bytes) with correction
+  rebuilds every 4096 symbols, accelerated DP (tries 32 +
+  dominant-match finder skip). Format v4: matched-literal
+  adaptive trees, dedicated decoder (fast/balanced modes, decode
+  ~4x v3, ~0.7x lzma6). Format v5: 4 interleaved rANS streams
+  (decode-fast/accel modes; decode parity class vs lzma6 at
+  64 KB+, superiority at SciFact 1 MB in final run 48.27 vs
+  42.90 MB/s, encode superiority, ratio 8-11% below lzma6;
+  8 KB ratio poor from snapshot bootstrap). Triple gate
+  (ratio+encode+decode vs lzma6, same mode) NOT passed by any
+  mode at any size/corpus: five Pareto modes shipped, ARCHIVAL
+  stays lzma. Ablation/design: NEURAL_CODEC_RESEARCH.md.
+- Native C accelerator + bit-exact Python references
+  (`neural_arith3.py`, `neural_arith4.py`, identical bytes
+  tested all modes); v1/v2/v3/v4/v5 streams decodable via
+  registry dispatch. Tests: 206 total (9 new v3, 7 new v4/v5).
+  CI native-parity job runs v2+v3+v4/v5 tests (Stephen: single
+  re-paste of ci/mca-x-ci.yml). No binaries committed.
+
 ## 0.6.0 — Neural-arith v2: LZMA encode-time parity (2026-12-25)
 - Research-first redesign (`docs/NEURAL_CODEC_RESEARCH.md`): rANS,
   PAQ/cmix context mixing + SSE/APM + match models, NNCP-class

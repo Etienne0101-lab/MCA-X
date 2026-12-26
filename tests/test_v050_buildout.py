@@ -89,9 +89,25 @@ class NeuralArithTests(unittest.TestCase):
 
 
 def _doc_vectors(n, chunk=160):
-    text = DOC.decode("utf-8", "replace")
-    chunks = [text[i:i + chunk] for i in range(0, len(text), chunk)
-              if len(text[i:i + chunk]) > 80]
+    # Fixed fixture text (not docs/MXMF.md): the KVTC error bounds
+    # must not drift when documentation changes. Structured,
+    # varied-but-related chunks like real doc text.
+    topics = [
+        "memory fabric compression provenance epistemic metadata",
+        "neural arithmetic coding optimal parsing ratio decode",
+        "hypergraph retrieval temporal causal relational dimensions",
+        "vector quantization recall embedding derivative canonical",
+        "deployment security authentication tenant isolation audit",
+        "consolidation tiering manifest selective retrieval objects",
+    ]
+    chunks = []
+    for i in range(400):
+        topic = topics[i % len(topics)]
+        chunks.append(
+            f"section {i} {topic} record {i * 7 % 131} "
+            f"evidence quality {i % 5} domain {topics[(i + 2) % 6]} "
+            f"measurement {i * 13 % 97} verified exact lossless "
+            f"profile budget allocation error bounds attention")
     vectors = [emb.hashing_embedding(c) for c in chunks]
     while len(vectors) < n:
         vectors = vectors + vectors

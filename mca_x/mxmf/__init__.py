@@ -12,7 +12,8 @@ Fabric runs on SQLite/filesystem and Postgres/BYTEA with parity tests.
 """
 from .fabric import MemoryFabric
 from .objects import build_object, validate_object
-from . import acmm, codecs, kvtc, neural_arith, specialized
+from . import acmm, codecs, kvtc, neural_arith, neural_arith2, neural_arith3, neural_arith4, specialized
 
 __all__ = ["MemoryFabric", "build_object", "validate_object",
-           "acmm", "codecs", "specialized", "kvtc", "neural_arith"]
+           "acmm", "codecs", "specialized", "kvtc", "neural_arith",
+           "neural_arith2", "neural_arith3", "neural_arith4"]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the MCA-X neural-arith v2 native accelerator (C99, ctypes).
+"""Build the MCA-X neural-arith native accelerator (v2+v3, C99, ctypes).
 
 Portable baseline by default (-O3, no -march). Set
 MCA_X_NATIVE_MARCH=1 for -march=native (Docker image builds).

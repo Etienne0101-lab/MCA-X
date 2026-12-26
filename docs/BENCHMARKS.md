@@ -333,3 +333,199 @@ ARCHIVAL therefore stays on lzma; neural-arith v2 is the gated
 candidate (`codecs.neural_archival_gate`), explicit-request only.
 Next ratio lever, identified by token-cost profiling: price-based
 optimal parsing + richer offset/length contexts.
+
+## v0.7.0 neural-arith v3 optimal parser (2026-12-25, dev VM)
+
+Identical harness/corpora as v0.6.0 (`--codec-parity`, median of 5
+with warmup, exact round-trip verified every row, single-thread
+unless labelled parallel; parallel row is one 1 MiB block at these
+sizes, so it equals serial — block parallelism only engages above
+1 MiB). Native accelerator built via `scripts/build_native.py`;
+peak RSS 57 MB (docs) / 82 MB (SciFact). Design/A-B evidence:
+`docs/NEURAL_CODEC_RESEARCH.md`.
+
+Repo docs+code+tests corpus (795,718 distinct bytes; 1 MB row
+skipped, corpus smaller than 1 MiB — stated, not padded):
+
+| Size | Codec | Ratio | Encode ms | Encode MB/s | Decode MB/s |
+|---:|---|---:|---:|---:|---:|
+| 8 KB | neural-arith v2 greedy | 2.097 | 4.9 | 1.67 | 1.35 |
+| 8 KB | neural-arith v3 fast | 2.082 | 4.5 | 1.84 | 2.54 |
+| 8 KB | neural-arith v3 optimal | 2.086 | 4.7 | 1.76 | 2.55 |
+| 8 KB | lzma6 | 2.090 | 3.3 | 2.51 | 42.6 |
+| 8 KB | lzma1 / bz2 / zstd3 | 2.042 / 2.106 / 2.047 | 1.0 / 1.8 / 6.5 | 8.06 / 4.48 / 1.26 | 35.5 / 18.9 / 1.94 |
+| 64 KB | neural-arith v2 greedy | 2.695 | 30.5 | 2.15 | 2.89 |
+| 64 KB | neural-arith v3 fast | 2.693 | 26.3 | 2.50 | 4.51 |
+| 64 KB | neural-arith v3 optimal | 2.752 | 59.1 | 1.11 | 4.14 |
+| 64 KB | lzma6 | 2.747 | 25.4 | 2.58 | 32.0 |
+| 64 KB | lzma1 / bz2 / zstd3 | 2.616 / 2.829 / 2.445 | 8.4 / 7.4 / 6.8 | 7.81 / 8.82 / 9.66 | 31.9 / 18.3 / 16.1 |
+| 256 KB | neural-arith v2 greedy | 3.570 | 79.9 | 3.28 | 5.17 |
+| 256 KB | neural-arith v3 fast | 3.586 | 77.2 | 3.40 | 7.83 |
+| 256 KB | neural-arith v3 optimal | 3.725 | 189.3 | 1.38 | 7.45 |
+| 256 KB | lzma6 | 3.726 | 107.3 | 2.44 | 44.7 |
+| 256 KB | lzma1 / bz2 / zstd3 | 3.411 / 3.743 / 3.128 | 22.5 / 26.4 / 9.9 | 11.64 / 9.94 / 26.57 | 42.0 / 21.3 / 42.7 |
+
+SciFact title+text corpus (7,783,564 bytes, distinct real text):
+
+| Size | Codec | Ratio | Encode ms | Encode MB/s | Decode MB/s |
+|---:|---|---:|---:|---:|---:|
+| 8 KB | neural-arith v2 greedy | 2.457 | 4.0 | 2.07 | 2.31 |
+| 8 KB | neural-arith v3 fast | 2.440 | 3.2 | 2.59 | 3.40 |
+| 8 KB | neural-arith v3 optimal | 2.457 | 4.1 | 2.00 | 3.40 |
+| 8 KB | lzma6 | 2.453 | 3.4 | 2.41 | 60.0 |
+| 8 KB | lzma1 / bz2 / zstd3 | 2.362 / 2.494 / 2.369 | 0.9 / 1.6 / 5.2 | 9.03 / 5.11 / 1.56 | 52.9 / 23.3 / 3.7 |
+| 64 KB | neural-arith v2 greedy | 2.877 | 22.2 | 2.95 | 3.56 |
+| 64 KB | neural-arith v3 fast | 2.905 | 21.6 | 3.03 | 5.28 |
+| 64 KB | neural-arith v3 optimal | 2.991 | 39.2 | 1.67 | 5.15 |
+| 64 KB | lzma6 | 2.966 | 25.4 | 2.58 | 35.6 |
+| 64 KB | lzma1 / bz2 / zstd3 | 2.763 / 3.089 / 2.662 | 6.5 / 7.7 / 6.4 | 10.11 / 8.51 / 10.18 | 33.5 / 19.4 / 15.0 |
+| 256 KB | neural-arith v2 greedy | 3.113 | 85.9 | 3.05 | 5.28 |
+| 256 KB | neural-arith v3 fast | 3.172 | 87.3 | 3.00 | 7.35 |
+| 256 KB | neural-arith v3 optimal | 3.322 | 202.5 | 1.29 | 6.66 |
+| 256 KB | lzma6 | 3.291 | 134.1 | 1.96 | 40.5 |
+| 256 KB | lzma1 / bz2 / zstd3 | 2.946 / 3.476 / 2.831 | 27.2 / 29.1 / 10.3 | 9.62 / 8.99 / 25.52 | 35.7 / 18.4 / 46.1 |
+| 1 MB | neural-arith v2 greedy | 3.378 | 535.2 | 1.96 | 7.28 |
+| 1 MB | neural-arith v3 fast | 3.465 | 463.8 | 2.26 | 9.23 |
+| 1 MB | neural-arith v3 optimal | 3.685 | 1485.7 | 0.71 | 8.02 |
+| 1 MB | lzma6 | 3.683 | 663.5 | 1.58 | 46.9 |
+| 1 MB | lzma1 / bz2 / zstd3 | 3.108 / 3.832 / 2.997 | 112.2 / 124.8 / 22.3 | 9.35 / 8.40 / 46.95 | 39.7 / 17.1 / 116.3 |
+
+A/B contributions (256 KB, development measurements; final rows
+above): v2 greedy -> v3 fast grammar 3.570->3.586 (docs),
+3.113->3.172 (SciFact) at similar encode speed; v3 fast -> v3
+optimal DP 3.586->3.725 (docs), 3.172->3.322 (SciFact) at ~2.4x
+encode time. Within the grammar, measured individually: rate-5
+adaptive tables +1.5-2% ratio (largest single grammar win),
+4 KiB price segments vs 32 KiB +0.7-1.5%, aligned offset low bits
++0.3-0.4%, length-class offset slot contexts +0.2-0.3% at
+256 KB, plain length contexts +0.2%, hash6 chain + dropping
+mixer order-4/sparse-6 tables +0.1-0.2% and faster, EMA literal
+prices (shift 3) +0.1%. Rejected by measurement: hash3 short
+matches (-0.4% ratio, much slower), short-rep token (neutral to
+-0.1%), candidate reuse (-1 to -1.7% ratio), DP length subsets
+(neutral), segments >4 KiB (stale prices), max-match 273
+(neutral here, kept 1024 for repetitive data).
+
+Gate verdict per size (`codecs.neural_archival_gate`, joint
+ratio >= lzma6 AND encode <= lzma6, optimal mode): SciFact
+ratio_pass at all four sizes, encode_pass at none; docs
+ratio_pass at 64 KB only (256 KB is a 3.725 vs 3.726 tie within
+noise, 8 KB overhead-dominated), encode_pass at none. Fast mode
+is the mirror image: encode_pass at 64 KB+ both corpora,
+ratio_pass at none. **The joint gate is not passed broadly, so
+ARCHIVAL stays lzma**; neural-arith optimal is the named
+candidate for ratio-critical explicit requests, fast mode for
+speed-critical ones. bz2 still beats both on ratio+encode speed
+on SciFact; decode remains far slower than lzma decode
+(adaptive context mixing asymmetry, stated not hidden). VM
+timing noise is material (shared CPUs); ratios are exact,
+encode times are medians.
+
+## v0.7.0 CaSPAC decode-fast modes (2026-12-25, dev VM)
+
+CaSPAC (Causal Snapshot-Priced Adaptive-Correction) adds format
+v4 (matched-literal adaptive trees; fast/balanced modes) and v5
+(causal-snapshot rANS, zero snapshot bytes, correction rebuilds
+every 4096 symbols; decode-fast/accel modes). Design, ablation,
+complexity: `docs/NEURAL_CODEC_RESEARCH.md`. Identical harness
+(`--codec-parity`, median of 5 with warmup, exact verified,
+single-thread; parallel row equals serial at <=1 MiB, one block).
+Peak RSS 58.7 MB (docs) / 82.3 MB (SciFact). VM timing noise is
+material; ratios exact, speeds medians. Docs corpus is the repo
+snapshot at benchmark time (860,889 distinct bytes; 1 MB skipped,
+corpus smaller — stated, not padded; exact reproduction drifts
+as docs/code change).
+
+Repo docs+code+tests corpus:
+
+| Size | Codec | Ratio | Encode MB/s | Decode MB/s |
+|---:|---|---:|---:|---:|
+| 8 KB | neural-arith-v3-optimal | 2.086 | 1.73 | 2.48 |
+| 8 KB | neural-arith-v4-balanced | 2.060 | 3.59 | 21.17 |
+| 8 KB | neural-arith-v4-fast | 2.044 | 6.25 | 18.37 |
+| 8 KB | neural-arith-v5-decode-fast | 1.573 | 5.99 | 23.55 |
+| 8 KB | neural-arith-v5-accel | 1.588 | 3.92 | 24.23 |
+| 8 KB | lzma6 | 2.090 | 2.53 | 41.86 |
+| 8 KB | lzma1 | 2.042 | 8.64 | 32.40 |
+| 8 KB | bz2 | 2.106 | 5.02 | 14.06 |
+| 8 KB | zstd3-cli | 2.047 | 1.47 | 2.18 |
+| 64 KB | neural-arith-v3-optimal | 2.764 | 1.70 | 4.53 |
+| 64 KB | neural-arith-v4-balanced | 2.739 | 2.65 | 21.99 |
+| 64 KB | neural-arith-v4-fast | 2.659 | 6.08 | 21.78 |
+| 64 KB | neural-arith-v5-decode-fast | 2.451 | 6.20 | 31.99 |
+| 64 KB | neural-arith-v5-accel | 2.519 | 3.06 | 31.53 |
+| 64 KB | lzma6 | 2.763 | 2.69 | 32.13 |
+| 64 KB | lzma1 | 2.624 | 9.65 | 32.14 |
+| 64 KB | bz2 | 2.829 | 8.85 | 18.58 |
+| 64 KB | zstd3-cli | 2.441 | 9.47 | 11.65 |
+| 256 KB | neural-arith-v3-optimal | 3.652 | 1.32 | 6.78 |
+| 256 KB | neural-arith-v4-balanced | 3.610 | 1.77 | 29.80 |
+| 256 KB | neural-arith-v4-fast | 3.462 | 5.91 | 28.68 |
+| 256 KB | neural-arith-v5-decode-fast | 3.313 | 5.83 | 43.13 |
+| 256 KB | neural-arith-v5-accel | 3.414 | 2.38 | 40.12 |
+| 256 KB | lzma6 | 3.651 | 2.42 | 43.35 |
+| 256 KB | lzma1 | 3.347 | 11.10 | 41.10 |
+| 256 KB | bz2 | 3.660 | 9.89 | 20.71 |
+| 256 KB | zstd3-cli | 3.079 | 26.79 | 44.32 |
+
+SciFact title+text corpus (7,783,564 bytes):
+
+| Size | Codec | Ratio | Encode MB/s | Decode MB/s |
+|---:|---|---:|---:|---:|
+| 8 KB | neural-arith-v3-optimal | 2.457 | 1.97 | 3.52 |
+| 8 KB | neural-arith-v4-balanced | 2.424 | 3.15 | 19.97 |
+| 8 KB | neural-arith-v4-fast | 2.393 | 6.60 | 25.89 |
+| 8 KB | neural-arith-v5-decode-fast | 1.824 | 6.61 | 27.73 |
+| 8 KB | neural-arith-v5-accel | 1.853 | 3.85 | 29.38 |
+| 8 KB | lzma6 | 2.453 | 2.26 | 42.48 |
+| 8 KB | lzma1 | 2.362 | 10.05 | 55.29 |
+| 8 KB | bz2 | 2.494 | 5.06 | 22.85 |
+| 8 KB | zstd3-cli | 2.369 | 1.36 | 1.70 |
+| 64 KB | neural-arith-v3-optimal | 2.991 | 1.40 | 5.16 |
+| 64 KB | neural-arith-v4-balanced | 2.948 | 2.17 | 24.47 |
+| 64 KB | neural-arith-v4-fast | 2.849 | 4.90 | 22.97 |
+| 64 KB | neural-arith-v5-decode-fast | 2.655 | 5.71 | 34.80 |
+| 64 KB | neural-arith-v5-accel | 2.741 | 2.58 | 35.37 |
+| 64 KB | lzma6 | 2.966 | 2.43 | 35.13 |
+| 64 KB | lzma1 | 2.763 | 9.63 | 31.60 |
+| 64 KB | bz2 | 3.089 | 8.33 | 18.25 |
+| 64 KB | zstd3-cli | 2.662 | 9.13 | 14.52 |
+| 256 KB | neural-arith-v3-optimal | 3.322 | 1.12 | 6.26 |
+| 256 KB | neural-arith-v4-balanced | 3.268 | 1.47 | 27.28 |
+| 256 KB | neural-arith-v4-fast | 3.115 | 4.51 | 26.29 |
+| 256 KB | neural-arith-v5-decode-fast | 3.032 | 4.36 | 41.39 |
+| 256 KB | neural-arith-v5-accel | 3.158 | 1.63 | 38.08 |
+| 256 KB | lzma6 | 3.291 | 1.92 | 41.04 |
+| 256 KB | lzma1 | 2.946 | 10.14 | 37.82 |
+| 256 KB | bz2 | 3.476 | 8.57 | 17.63 |
+| 256 KB | zstd3-cli | 2.831 | 24.54 | 44.97 |
+| 1 MB | neural-arith-v3-optimal | 3.685 | 0.67 | 6.59 |
+| 1 MB | neural-arith-v4-balanced | 3.627 | 0.81 | 30.52 |
+| 1 MB | neural-arith-v4-fast | 3.411 | 3.05 | 28.46 |
+| 1 MB | neural-arith-v5-decode-fast | 3.374 | 3.07 | 48.27 |
+| 1 MB | neural-arith-v5-accel | 3.517 | 0.98 | 45.60 |
+| 1 MB | lzma6 | 3.683 | 1.52 | 42.90 |
+| 1 MB | lzma1 | 3.108 | 9.20 | 38.58 |
+| 1 MB | bz2 | 3.832 | 8.66 | 17.46 |
+| 1 MB | zstd3-cli | 2.997 | 48.33 | 115.65 |
+
+Decode vs lzma6, explicitly: v5 decode-fast reaches decode
+parity class at 64 KB+ (docs 31.99 vs 32.13 MB/s at 64 KB,
+43.13 vs 43.35 at 256 KB; SciFact 41.39 vs 41.04 at 256 KB,
+48.27 vs 42.90 at 1 MB — superiority at 1 MB SciFact in this
+run) with encode superiority at every size >=64 KB (e.g.
+SciFact 1 MB 3.07 vs 1.52 MB/s), at ratio 8-11% below lzma6.
+v4 decode is ~0.65-0.7x lzma6 (29.80 vs 43.35 docs 256 KB),
+~4x v3 optimal decode. 8 KB: v5 ratio collapses (1.573 docs)
+from uniform-snapshot bootstrap; v4/v3 are the 8 KB modes.
+
+Triple-parity verdict (ratio >= lzma6 AND encode <= lzma6 AND
+decode <= lzma6, same mode, single-thread): **not achieved by
+any mode at any size/corpus**. Optimal (v3) passes ratio only
+(SciFact all sizes, docs 64/256 KB); decode-fast (v5) passes
+encode+decode at 256 KB/1 MB SciFact and near-parity decode on
+docs, fails ratio; balanced (v4) and accel (v5) are intermediate
+Pareto points. ARCHIVAL stays lzma; `neural_archival_gate`
+evaluates all five modes per size. bz2 still beats every neural
+mode on ratio+encode on SciFact (decode slower); zstd3 decode
+is fastest at 1 MB with much lower ratio.

@@ -1,6 +1,6 @@
 # Verification & Honest Limits
 
-## What is proven (182 automated tests; 176 run locally, 6 Postgres-gated)
+## What is proven (206 automated tests; 200 run locally, 6 Postgres-gated)
 `python3 -m unittest discover -s tests` — domains/validators (math,
 software, physics units, legal, causal, verified-requires-provenance),
 memory (six dimensions, pre-commit rejection, versioning, tenant
@@ -54,6 +54,12 @@ manifest SQL filter parity incl. LIKE-escape; Postgres fabric parity
 (put/get/tier/search/consolidate/metrics/artifacts/rollback+re-init)
 verified locally against real PostgreSQL 16.2 (pgserver) and re-proven
 in CI against pgvector/pg16.
+v0.6.0-v0.7.0 neural-arith v2/v3/v4/v5: exact round-trips all
+modes, Python/native byte identity, v1-v5 legacy decode via
+registry, DP optimal <= greedy on crafted input, corruption/
+truncation/bad-version/snapshot-desync refusal (SHA-256),
+parallel == serial above one block, triple-gate Pareto logic,
+CI-safe encode/decode parity margins vs lzma6.
 Model independence is test-proven: identical evidence bundle/context
 through extractive and stub OpenAI-compatible adapters, memory
 unchanged.
@@ -136,3 +142,13 @@ unchanged.
   byte-identical streams, corruption/truncation/bad-magic refused,
   parallel == serial output, CI-safe encode parity assertion
   (<=1.5x lzma6 at 64 KB; measured <=1.0x on reference VM).
+- v0.7.0 neural-arith v3: exact round-trips both modes
+  (empty/1-byte/random/docs 8 KB/64 KB), v1+v2 legacy decode via
+  registry, Python/native byte-identical streams both modes
+  (also verified at 64 KB docs + SciFact during development),
+  DP optimal <= greedy size on crafted input, corruption/
+  truncation/bad-magic/bad-mode refused, parallel == serial
+  output, joint archival gate logic (ratio-only or speed-only
+  pass does not promote), CI-safe fast-encode parity (<=1.5x
+  lzma6) + optimal ratio (<=1.02x lzma6 size) assertions.
+  Benchmark exactness verified every row both corpora.

@@ -122,3 +122,173 @@ slower — scaling beyond that is unproven here and must be measured
 on the deployment host. Decode is 2–3x faster than encode but far
 slower than LZMA decode; that asymmetry is inherent to adaptive
 context mixing and is stated, not hidden.
+
+## v3 optimal parser (v0.7.0)
+
+Stephen's directive: build the optimal parser to close the ratio
+gap. Design: forward DP shortest-path over literal/match/rep
+tokens with true bit prices (1/256 bit, integer-log price table,
+identical in C and Python) from a frozen snapshot of the adaptive
+flag/length/offset tables, refreshed every 4 KiB segment, plus
+EMA literal class prices measured from actual literal bit costs
+during emission (the mixer itself is too expensive to price
+exactly per DP position; class EMA by prev-byte/byte class and
+match-expected equality was the measured compromise). Rep-state
+is carried on the best path per position (LZMA optimum-array
+style): optimal under the snapshot prices + that approximation,
+not under the true adaptive trajectory — stated plainly. Decoder
+needs no prices. Grammar changes that paid, each A/B measured at
+256 KB on docs + SciFact: tiered length coder; LZMA-style
+pos-slot offset coding with length-class slot contexts and
+aligned low-4 bits (offset cost was the v2 bottleneck at ~15
+bits/match); state x pos-state x prev-byte flag contexts; rate-5
+adaptive tables (+1.5-2%, largest grammar win — slower
+adaptation, less noisy probabilities); 4 KiB price segments
+(+0.7-1.5% vs 32 KiB; 1-2 KiB marginally better ratio, slower);
+hash6 chain + hash4 short-match chain with aggressive adaptive
+breaks (candidate search was 74% of optimal encode time at
+1 MB before this); dropping mixer order-4/sparse-6 tables
+(ratio-neutral, less cache pressure). Rejected by measurement:
+hash3 len-3 matches (DP prices undervalued their true cost),
+short-rep token, candidate reuse across positions, DP length
+subsets, richer literal price classes (4096 classes hurt),
+length contexts by type x pos-state (plain was better).
+
+Result: optimal mode ratio >= lzma preset 6 on SciFact at
+8 KB-1 MB and tied on repo docs at 64-256 KB, at ~1.5-2.2x
+lzma6 encode time; fast greedy mode (same grammar) encodes
+at/above lzma6 speed at 64 KB+ with ratio 2-6% below. The two
+modes are the measured Pareto frontier; neither passes the joint
+ARCHIVAL gate (ratio >= lzma6 AND encode <= lzma6) broadly, so
+ARCHIVAL stays lzma. Full tables: BENCHMARKS.md v0.7.0.
+Remaining levers, honestly: a binary-tree match finder
+(LZMA bt4 class) to cut candidate-search cost at large windows,
+exact literal pricing via frozen mixer snapshot for small
+segments, and parallel segment parsing with price/model
+checkpointing (currently parallelism is per 1 MiB block only).
+
+## CaSPAC: decode parity + frozen-snapshot/optimal-parse mitigation (v0.7.0)
+
+Stephen's follow-on directives: decode parity with lzma6 at the
+very least (superiority in encode and decode the aim), and devise
+an innovative method mitigating both ratio loss from frozen
+snapshots and encode-time loss from optimal parsing while keeping
+both benefits.
+
+### The method: CaSPAC
+
+**CaSPAC — Causal Snapshot-Priced Adaptive-Correction parsing.**
+The core move is to make every snapshot *causal*: derived only
+from data the decoder has already decoded, so it costs zero
+stored bytes, and to pair each frozen snapshot with a cheap
+adaptive correction that recovers drift.
+
+1. **Encoder-only causal price snapshot (v3/v4).** DP token
+   prices come from adaptive-table state adapted through the
+   previous 4 KiB segment. The snapshot is never stored and the
+   decoder never needs it; the coding model itself keeps adapting
+   online (decoder mirrors it), so there is no frozen-model ratio
+   loss at all in the binary-coded formats. The snapshot that
+   would cost ratio if stored instead makes optimal parsing exact
+   under its price model and cheap: DP inner-loop pricing is
+   table lookup, no model simulation per position.
+2. **Adaptive correction of snapshot drift.** EMA literal class
+   prices measured from actual emission bit costs (shift 3)
+   correct the frozen price snapshot during the segment; online
+   rate-5 probability adaptation corrects the coding model
+   itself. In v5 the correction is explicit: causal CDF tables
+   are rebuilt every 4096 symbols from counts that include
+   current-segment symbols (encoder records each symbol's
+   freq/cum in a forward pass, then rANS-encodes in reverse;
+   decoder rebuilds at identical points).
+3. **Causal CDF snapshot entropy layer (v5).** Per 64 KiB
+   entropy segment, symbol CDFs are frozen from the *previous*
+   segment's symbol counts. The decoder recounts the tokens it
+   just decoded, so the snapshot is reconstructed, not stored:
+   zero snapshot bytes in steady state, and the first segment
+   bootstraps from uniform counts plus correction rebuilds.
+   Frozen CDFs remove the rANS LIFO objection: 4 interleaved
+   rANS streams decode symbols (type / literal / length /
+   offset-slot / aligned-low) by coarse-indexed CDF lookup.
+4. **Accelerated optimal parsing (accel mode).** Snapshot-priced
+   DP with reduced hash6 tries (32) and dominant-match finder
+   skip: inside a match of length >= 16, finder search is
+   skipped for half its length (rep candidates only). Candidate
+   search was 72% of optimal encode time (profiled); accel cuts
+   it at a measured ratio cost of ~0.6-1.7% vs full DP.
+5. **Decode-fast literal trees (v4).** The context mixer is the
+   decode bottleneck (per-bit weight updates). v4 replaces it
+   with matched-byte adaptive binary trees (prev-byte-class
+   context, direct probability storage clamped 32..4064, rate 5)
+   and a dedicated decoder (local range state, inlined adaptive
+   bits, memcpy match copy): decode ~4x v3.
+
+Complexity: DP O(seg_len x candidates x lengths) with O(1)
+snapshot price lookups; finder chain search dominates encode.
+v5 decode O(symbols) with O(1) coarse CDF lookup; correction
+rebuild O(contexts x alphabet) every 4096 symbols, amortized
+~2 table entries/symbol. Memory: price snapshot ~30 KB, v5
+tables ~90 KB, finder chains 8 B/byte of block.
+
+### Ablation (measured, 256 KB unless stated)
+
+Frozen-snapshot ratio loss and its mitigation:
+- Fully frozen model (no adaptation, initial probabilities):
+  ratio collapses (docs 3.498 -> 2.887, SciFact 3.117 -> 2.563
+  at 256 KB) and decode gains only ~10% in v4 form. Rejected:
+  a stored trained snapshot would need its bytes counted and
+  still lags drift.
+- Causal snapshot, no correction (v5, 64 KiB segments): ratio
+  3.502 docs / 2.753 SciFact (development corpus), decode
+  52-65 MB/s. First-segment uniform bootstrap dominates the
+  loss at 64 KB total input (ratio 2.29 docs).
+- Causal snapshot + adaptive correction (4096 symbols): ratio
+  3.866 docs / 3.034 SciFact, decode 44 / 37 MB/s — correction
+  recovers most of the frozen loss at ~15-25% decode cost vs
+  frozen-only, still at/above lzma6 decode speed class.
+  Correction every 2048 symbols: +~1% ratio, decode drops
+  below lzma6; every 8192: -~2% ratio. 4096 is the measured
+  joint optimum. Delta-encoded stored snapshots were not
+  needed: causality makes snapshot bytes zero, strictly better
+  than delta coding a stored snapshot.
+- Segment size: 16 KiB causal segments improve frozen ratio
+  (3.631 docs) but correction at 64 KiB beats it (3.866) with
+  fewer rebuilds; 64 KiB + correction chosen.
+
+Optimal-parse encode loss and its mitigation:
+- Greedy (fast) vs full DP (balanced/optimal): DP +3.5-4.5%
+  ratio at ~2.5-3.5x encode time.
+- Tries 256 -> 64 alone: ratio-neutral, encode ~neutral
+  (adaptive chain breaks already prune).
+- Accel (tries 32 + dominant-match skip): encode 1.35-1.55x
+  faster than full DP, ratio -0.6% (SciFact 256 KB) to -1.7%
+  (docs 256 KB) vs full DP, still +1.5-4% ratio vs greedy.
+- Candidate reuse across positions: -1 to -1.7% ratio, rejected
+  earlier. DP length subsets: neutral, rejected.
+
+Entropy layer: byte-wise rANS with causal frozen CDFs vs
+carry-less binary range coder at equal tokenization (v5 vs v4,
+greedy, 256 KB): decode 44 vs 33 MB/s (docs), 37 vs 26 MB/s
+(SciFact); ratio -4% / -2.7% (symbol grammar + CDF lag vs
+per-bit adaptive trees). tANS/FSE alias tables were not needed:
+coarse-indexed rANS CDF lookup already reaches lzma6 decode
+class; FSE table-build cost per segment would exceed the
+correction-rebuild budget. SIMD probability ops: not used —
+the rANS/coarse-lookup path is scalar and already at parity;
+match copy is memcpy. Parallel block decode/encode: independent
+1 MiB blocks, output identical to serial (tested); single-thread
+numbers are primary.
+
+### Triple-parity verdict
+
+No single mode achieves ratio >= lzma6 AND encode <= lzma6 AND
+decode <= lzma6 simultaneously at 64 KB/256 KB/1 MB on both
+corpora. The measured Pareto frontier (BENCHMARKS.md v0.7.0
+CaSPAC): optimal wins ratio only; decode-fast wins encode +
+decode only; balanced/accel sit between. ARCHIVAL stays lzma;
+the triple gate in `codecs.neural_archival_gate` evaluates every
+mode and reports per-mode pass/fail. Bottleneck, profiled:
+ratio needs the context mixer / per-bit adaptation that decode
+speed forbids, and optimal parsing needs candidate search that
+encode speed forbids; CaSPAC moves both frontiers but does not
+collapse them into one mode.

@@ -345,54 +345,111 @@ class VectorQuant(Codec):
 
 
 class NeuralArith(Codec):
-    """Neural arithmetic coding v2 (v0.6.0): integer-only PAQ-style
-    logistic context mixing + LZ/repeat-offset front-end + carry-less
-    binary range coder. Native C accelerator (ctypes) with bit-exact
-    pure-Python reference fallback; v1 streams remain decodable.
-    Exact lossless (SHA-256 verified). ARCHIVAL candidate: becomes
-    eligible as archival default only when the measured quality gate
-    (ratio >= lzma preset 6 AND encode <= lzma preset 6 on larger
-    corpora) passes — see docs/NEURAL_CODEC_RESEARCH.md/BENCHMARKS.md.
-    Until then explicit request only; never in the active pathway."""
-    name = "neural-arith"; version = "2"
+    """Neural arithmetic coding v3/v4/v5 (v0.7.0, CaSPAC).
+
+    Modes (measured Pareto frontier, BENCHMARKS.md):
+    - optimal (default, format v3): price-based DP optimal parser +
+      integer context mixer; ratio >= lzma preset 6 on SciFact,
+      encode/decode slower than lzma6.
+    - balanced (v4): optimal DP + matched-literal adaptive trees;
+      ratio near lzma6, decode ~4x v3, encode slower than lzma6.
+    - fast (v4): greedy parser; encode faster than lzma6, ratio
+      below, decode ~4x v3 but below lzma6.
+    - decode-fast (v5): greedy + causal-snapshot rANS; encode and
+      decode at/above lzma6 speed class, ratio below.
+    - accel (v5): accelerated DP (reduced tries, dominant-match
+      finder skip) + causal-snapshot rANS; ratio between
+      decode-fast and balanced, decode near lzma6.
+    No single mode passes the triple gate (ratio >= lzma6 AND
+    encode <= lzma6 AND decode <= lzma6) broadly, so ARCHIVAL
+    stays lzma and neural-arith is explicit-request only.
+    Native C accelerator with bit-exact pure-Python reference;
+    v1/v2/v3/v4/v5 streams decodable. Exact lossless (SHA-256)."""
+    name = "neural-arith"; version = "5"
     data_types = ("text", "bytes")
-    encode_complexity = "O(n) tokens; native ~LZMA-preset-6 speed class"
-    decode_complexity = "O(n) tokens; faster than encode"
-    reconstruction = "decoder + pinned integer model/architecture/block size"
-    limitations = ("ratio still below lzma preset 6 on measured corpora "
-                   "(see BENCHMARKS.md); input cap 16 MiB/object; "
+    encode_complexity = ("O(n) tokens; fast/decode-fast modes faster "
+                         "than lzma preset 6, optimal modes slower")
+    decode_complexity = ("O(n) tokens; v5 rANS decode lzma6 speed "
+                         "class, v4 ~4x v3, v3 slowest")
+    reconstruction = "decoder + pinned integer model/grammar/block size"
+    limitations = ("no mode passes ratio+encode+decode triple gate vs "
+                   "lzma6 broadly (Pareto modes shipped); 8 KB inputs "
+                   "pay model/snapshot warmup; input cap 16 MiB/object; "
                    "pure-Python fallback identical bytes but slow")
     compatibility = "experimental-archival"
+    MODES = ("optimal", "balanced", "fast", "decode-fast", "accel")
     def encode(self, data, params=None):
-        from . import neural_arith2
+        from . import neural_arith3, neural_arith4
         p = params or {}
-        return neural_arith2.encode_v2(
-            data, parallel=bool(p.get("parallel")),
-            workers=int(p.get("workers", 4)),
-            force_reference=bool(p.get("force_reference")))
+        mode = p.get("mode", "optimal")
+        kw = {"parallel": bool(p.get("parallel")),
+              "workers": int(p.get("workers", 4)),
+              "force_reference": bool(p.get("force_reference"))}
+        if mode == "optimal":
+            return neural_arith3.encode_v3(data, mode="optimal", **kw)
+        if mode in ("balanced", "fast"):
+            return neural_arith4.encode_v4(data, mode=mode, **kw)
+        if mode in ("decode-fast", "accel"):
+            return neural_arith4.encode_v5(data, mode=mode, **kw)
+        raise ValidationError(
+            f"neural-arith mode must be one of {self.MODES}")
     def decode(self, data, params=None):
-        from . import neural_arith, neural_arith2
-        if len(data) > 4 and data[:4] == b"MXNA" and data[4] == 2:
-            return neural_arith2.decode_v2(data, params)
+        from . import neural_arith, neural_arith2, neural_arith3, neural_arith4
+        if len(data) > 4 and data[:4] == b"MXNA":
+            if data[4] == 5:
+                return neural_arith4.decode_v5(data, params)
+            if data[4] == 4:
+                return neural_arith4.decode_v4(data, params)
+            if data[4] == 3:
+                return neural_arith3.decode_v3(data, params)
+            if data[4] == 2:
+                return neural_arith2.decode_v2(data, params)
         return neural_arith.decode(data, params)  # v1 legacy
 
 
 def neural_archival_gate(rows: list[dict]) -> dict:
-    """Quality gate for promoting neural-arith to ARCHIVAL default.
-    rows: benchmark dicts with codec/ratio/encode_ms at a larger size.
-    Eligible only if ratio >= lzma6 and encode_ms <= lzma6."""
+    """Triple gate for promoting neural-arith to ARCHIVAL default.
+    rows: benchmark dicts with codec/ratio/encode_ms/decode_ms at one
+    size. Eligible only if some neural mode has ratio >= lzma6 AND
+    encode_ms <= lzma6 AND decode_ms <= lzma6 simultaneously.
+    Per-mode Pareto verdicts are reported either way."""
     by = {r["codec"]: r for r in rows}
-    na, lz = by.get("neural-arith-v2"), by.get("lzma6")
-    if not na or not lz:
-        return {"eligible": False, "reason": "missing neural-arith-v2/lzma6 rows"}
-    ok = na["ratio"] >= lz["ratio"] and na["encode_ms"] <= lz["encode_ms"]
-    return {"eligible": ok,
-            "ratio_neural": na["ratio"], "ratio_lzma6": lz["ratio"],
-            "encode_ms_neural": na["encode_ms"],
+    lz = by.get("lzma6")
+    mode_rows = {name: by[name] for name in (
+        "neural-arith-v3-optimal", "neural-arith-v4-balanced",
+        "neural-arith-v4-fast", "neural-arith-v5-decode-fast",
+        "neural-arith-v5-accel") if name in by}
+    if not lz or not mode_rows:
+        return {"eligible": False,
+                "reason": "missing neural-arith/lzma6 rows"}
+    modes = {}
+    eligible = False
+    for name, na in mode_rows.items():
+        ratio_pass = na["ratio"] >= lz["ratio"]
+        encode_pass = na["encode_ms"] <= lz["encode_ms"]
+        decode_pass = na.get("decode_ms", float("inf")) <= lz.get(
+            "decode_ms", float("inf"))
+        triple = ratio_pass and encode_pass and decode_pass
+        eligible = eligible or triple
+        modes[name] = {
+            "ratio": na["ratio"], "encode_ms": na["encode_ms"],
+            "decode_ms": na.get("decode_ms"),
+            "ratio_pass": ratio_pass, "encode_pass": encode_pass,
+            "decode_pass": decode_pass, "triple_pass": triple}
+    best = mode_rows.get("neural-arith-v3-optimal") or next(
+        iter(mode_rows.values()))
+    return {"eligible": eligible,
+            "ratio_neural": best["ratio"], "ratio_lzma6": lz["ratio"],
+            "encode_ms_neural": best["encode_ms"],
             "encode_ms_lzma6": lz["encode_ms"],
-            "reason": ("gate passed" if ok else
-                       "gate not passed; ARCHIVAL stays lzma, neural-arith "
-                       "explicit-request only")}
+            "decode_ms_lzma6": lz.get("decode_ms"),
+            "ratio_pass": best["ratio"] >= lz["ratio"],
+            "encode_pass": best["encode_ms"] <= lz["encode_ms"],
+            "modes": modes,
+            "reason": ("triple gate passed" if eligible else
+                       "triple gate not passed by any mode; ARCHIVAL "
+                       "stays lzma, neural-arith explicit-request only "
+                       "(Pareto modes)")}
 
 
 REGISTRY = {c.name: c for c in

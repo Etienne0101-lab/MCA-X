@@ -31,7 +31,8 @@ static const int SQUASH_T[33] = {1,2,3,6,10,16,27,45,73,120,194,310,488,747,1101
 static int stretch_tbl[4096];
 static int tables_ready = 0;
 static inline int squash(int d){
-  if(d>2047) return 4095; if(d<-2047) return 0;
+  if(d>2047) return 4095;
+  if(d<-2047) return 0;
   int w=d&127; int i=(d>>7)+16;
   return (SQUASH_T[i]*(128-w)+SQUASH_T[i+1]*w+64)>>7;
 }
@@ -89,12 +90,18 @@ typedef struct {
   uint16_t flagtab[8192];
   uint16_t lentab[512];
   uint16_t offtab[2048];
+  /* v3 grammar tables (zero = prob 2048 via xor-2048 storage) */
+  uint16_t flag3[1024];
+  uint16_t len3[1024];
+  uint16_t off3[8192];
+  uint16_t lit4[196608]; /* v4 decode-fast literal trees */
   int prevb[8];
   uint32_t wordh;
   int reps[4];
   int prev_match;
-  int *touched[NTAB+3];
-  int ntouched[NTAB+3];
+  int state3; /* 0 after literal, 1 after match, 2 after rep/short-rep */
+  int *touched[NTAB+7];
+  int ntouched[NTAB+7];
 } Model;
 
 static Model* model_new(void){
@@ -110,6 +117,10 @@ static Model* model_new(void){
   m->touched[NTAB]=(int*)malloc(8192*4);
   m->touched[NTAB+1]=(int*)malloc(512*4);
   m->touched[NTAB+2]=(int*)malloc(2048*4);
+  m->touched[NTAB+3]=(int*)malloc(1024*4);
+  m->touched[NTAB+4]=(int*)malloc(1024*4);
+  m->touched[NTAB+5]=(int*)malloc(8192*4);
+  m->touched[NTAB+6]=(int*)malloc(196608*4);
   return m;
 }
 static void model_reset(Model*m){
@@ -117,12 +128,20 @@ static void model_reset(Model*m){
   for(int k=0;k<m->ntouched[NTAB];k++) m->flagtab[m->touched[NTAB][k]]=0;
   for(int k=0;k<m->ntouched[NTAB+1];k++) m->lentab[m->touched[NTAB+1][k]]=0;
   for(int k=0;k<m->ntouched[NTAB+2];k++) m->offtab[m->touched[NTAB+2][k]]=0;
+  /* v3/v4 tables: memset (direct-prob v4 updates record no touched
+     entries; memset also prevents cross-format cache pollution) */
+  memset(m->flag3,0,sizeof(m->flag3));
+  memset(m->len3,0,sizeof(m->len3));
+  memset(m->off3,0,sizeof(m->off3));
+  memset(m->lit4,0,12288*2);
   m->ntouched[NTAB]=m->ntouched[NTAB+1]=m->ntouched[NTAB+2]=0;
+  m->ntouched[NTAB+3]=m->ntouched[NTAB+4]=m->ntouched[NTAB+5]=0;
+  m->ntouched[NTAB+6]=0;
   for(int i=0;i<512;i++) for(int j=0;j<NIN;j++) m->W[i][j]=(1<<16)/NIN;
   for(int i=0;i<64;i++) for(int j=0;j<64;j++) m->apm[i][j]=(uint16_t)(j*64+32);
   for(int i=0;i<16;i++) for(int j=0;j<64;j++) m->apm2[i][j]=(uint16_t)(j*64+32);
   memset(m->prevb,0,sizeof(m->prevb)); memset(m->reps,0,sizeof(m->reps));
-  m->wordh=0; m->prev_match=0;
+  m->wordh=0; m->prev_match=0; m->state3=0;
 }
 /* thread-local reuse: touched-entry reset avoids re-zeroing ~3.4MB of
    tables per block (dominant cost at 8KB). Output bytes unchanged. */
@@ -133,7 +152,9 @@ static Model* model_acquire(void){
 }
 static void model_free(Model*m){ if(!m)return; if(!model_cache){ model_cache=m; return; }
   for(int i=0;i<NTAB;i++){ free(m->tab[i]); free(m->touched[i]); }
-  free(m->touched[NTAB]); free(m->touched[NTAB+1]); free(m->touched[NTAB+2]); free(m); }
+  free(m->touched[NTAB]); free(m->touched[NTAB+1]); free(m->touched[NTAB+2]);
+  free(m->touched[NTAB+3]); free(m->touched[NTAB+4]); free(m->touched[NTAB+5]);
+  free(m->touched[NTAB+6]); free(m); }
 
 static void advance_byte(Model*m,int byte){
   if((byte>='a'&&byte<='z')||(byte>='A'&&byte<='Z')) m->wordh=m->wordh*31+(uint32_t)(byte|32);
@@ -145,7 +166,7 @@ static void advance_byte(Model*m,int byte){
 /* adaptive single-table bit: returns prob, caller codes then updates via adapt_update */
 static inline int adapt_prob(uint16_t*tab,int idx){ return clamp12((tab[idx]&4095)^2048); }
 static inline void adapt_update(Model*m,int list,uint16_t*tab,int idx,int bit,int rate){
-  if(tab[idx]==0) m->touched[list][m->ntouched[list]++]=idx;
+  if((tab[idx]>>12)==0) m->touched[list][m->ntouched[list]++]=idx;
   int p=(tab[idx]&4095)^2048; int c=tab[idx]>>12;
   int np=clamp12(p+(((bit<<12)-p)>>rate));
   if(c<15)c++;
@@ -153,7 +174,26 @@ static inline void adapt_update(Model*m,int list,uint16_t*tab,int idx,int bit,in
 }
 
 /* literal byte: predict/update per bit; encode or decode via callbacks inlined by mode */
-typedef struct { Model*m; RCEnc*enc; RCDec*dec; } Coder;
+typedef struct { int pos,kind,len,off,rep,state,prevb,prev_match,byte,expected; } Tok;
+typedef struct { Model*m; RCEnc*enc; RCDec*dec; int track_cost; int lit_cost; int rate3; int skip_mask; int lit_mode; int frozen; int cur_pos; Tok*cap_toks; int cap_n; int cap_cap; int dp_tries; int dp_skip; } Coder;
+
+/* ---- bit prices (1/256 bit), integer-only, identical in Python ----
+   price(p1,bit) = 256*(12 - log2(q)), q = bit?p1:4096-p1, with log2
+   by deterministic integer repeated squaring (max err 0.004 bit). */
+static int price_tbl[4097];
+static int log2_fixed(int q){ /* floor(256*log2(q)), q>=1 */
+  int e=0; while((1<<(e+1))<=q) e++;
+  uint32_t x=(uint32_t)q<<(16-e); int frac=0;
+  for(int i=7;i>=0;i--){ x=(uint32_t)(((uint64_t)x*x)>>16);
+    if(x>=131072){ x>>=1; frac|=1<<i; } }
+  return e*256+frac;
+}
+static void init_prices(void){
+  static int ready=0; if(ready) return;
+  for(int q=1;q<=4096;q++) price_tbl[q]=256*12-log2_fixed(q);
+  ready=1;
+}
+static inline int bit_price(int p1,int bit){ return price_tbl[bit?p1:4096-p1]; }
 
 static int code_literal_bit(Coder*c, const uint32_t*base, int node, int nb,
                             int expected, int bit_in){
@@ -161,6 +201,7 @@ static int code_literal_bit(Coder*c, const uint32_t*base, int node, int nb,
   uint32_t ctx[NTAB]; int st[NIN]; int64_t sum=0;
   int32_t*w=m->W[(m->prev_match<<8)|m->prevb[0]];
   for(int i=0;i<NTAB;i++){
+    if(c->skip_mask&(1<<i)){ ctx[i]=0; st[i]=0; continue; }
     ctx[i]=(base[i]^(uint32_t)(node*0x9E37))&(uint32_t)(TSIZE[i]-1);
     if(i==0)ctx[i]=(uint32_t)node;
     if(i==1)ctx[i]=base[i]|(uint32_t)node;
@@ -174,19 +215,23 @@ static int code_literal_bit(Coder*c, const uint32_t*base, int node, int nb,
   int pmix=squash((int)(sum>>16));
   int bucket=pmix>>6;
   int p1=clamp12(m->apm[m->prevb[0]>>2][bucket]);
-  int p=clamp12(m->apm2[(m->prevb[0]>>4)&15][p1>>6]);
+  int p=(c->skip_mask&256)?p1:clamp12(m->apm2[(m->prevb[0]>>4)&15][p1>>6]);
   int bit;
-  if(c->enc){ bit=bit_in; rc_encode(c->enc,bit,p); }
+  if(c->enc){ bit=bit_in; if(!c->cap_toks) rc_encode(c->enc,bit,p); }
   else bit=rc_decode(c->dec,p);
+  if(c->track_cost && c->enc) c->lit_cost += bit_price(p,bit);
   /* updates (identical both sides) */
   int nv=clamp12(m->apm[m->prevb[0]>>2][bucket]+(((bit<<12)-p1)>>6));
   m->apm[m->prevb[0]>>2][bucket]=(uint16_t)nv;
-  int nv2=clamp12(m->apm2[(m->prevb[0]>>4)&15][p1>>6]+(((bit<<12)-p)>>6));
-  m->apm2[(m->prevb[0]>>4)&15][p1>>6]=(uint16_t)nv2;
+  if(!(c->skip_mask&256)){
+    int nv2=clamp12(m->apm2[(m->prevb[0]>>4)&15][p1>>6]+(((bit<<12)-p)>>6));
+    m->apm2[(m->prevb[0]>>4)&15][p1>>6]=(uint16_t)nv2;
+  }
   int errm=(bit<<12)-pmix;
   for(int i=0;i<NIN;i++) w[i]+=(st[i]*errm)>>15;
   for(int i=0;i<NTAB;i++){
-    uint16_t e=m->tab[i][ctx[i]]; if(e==0) m->touched[i][m->ntouched[i]++]=(int)ctx[i];
+    if(c->skip_mask&(1<<i)) continue;
+    uint16_t e=m->tab[i][ctx[i]]; if((e>>12)==0) m->touched[i][m->ntouched[i]++]=(int)ctx[i];
     int pp=(e&4095)^2048; int cnt=e>>12;
     int rate=1+(cnt>10?4:(cnt>>2));
     int np=clamp12(pp+(((bit<<12)-pp)>>rate));
@@ -216,9 +261,11 @@ static int code_literal(Coder*c,int byte_in,int expected){
 }
 
 static int code_adaptive(Coder*c,int list,uint16_t*tab,int idx,int bit_in,int rate){
+  if(list>=NTAB+3) rate=c->rate3;
   int p=adapt_prob(tab,idx); int bit;
-  if(c->enc){ bit=bit_in; rc_encode(c->enc,bit,p); } else bit=rc_decode(c->dec,p);
-  adapt_update(c->m,list,tab,idx,bit,rate);
+  if(c->enc){ bit=bit_in; if(!c->cap_toks) rc_encode(c->enc,bit,p); } else bit=rc_decode(c->dec,p);
+  if(c->track_cost && c->enc && list==NTAB+6) c->lit_cost += bit_price(p,bit);
+  if(!c->frozen) adapt_update(c->m,list,tab,idx,bit,rate);
   return bit;
 }
 /* exp-golomb value v>=0 */
@@ -236,7 +283,7 @@ static int code_value(Coder*c,int list,uint16_t*tab,int ctx_base,int v_in){
 }
 
 /* ---------------- encoder parser ---------------- */
-static int match_len_at(const uint8_t*buf,int n,int cand,int pos,int maxlen){
+static int match_len_at(const uint8_t*buf,int cand,int pos,int maxlen){
   int l=0;
   while(l<maxlen && buf[cand+l]==buf[pos+l]) l++;
   return l;
@@ -246,7 +293,8 @@ static int offset_cost(int off){ int s=0; while((1<<(s+1))<=off) s++; return 2*s
 int mxna_encode_block(const uint8_t*in,int n,uint8_t*out,int out_cap){
   Model*m=model_acquire(); if(!m) return -1;
   RCEnc enc; enc.low=0; enc.range=0xFFFFFFFFu; enc.out=out; enc.cap=(size_t)out_cap; enc.len=0; enc.cache=0; enc.cache_size=1;
-  Coder c; c.m=m; c.enc=&enc; c.dec=NULL;
+  Coder c; c.m=m; c.enc=&enc; c.dec=NULL; c.track_cost=0; c.lit_cost=0; c.rate3=4; c.skip_mask=0; c.lit_mode=0; c.frozen=0; c.cur_pos=0;
+  c.cap_toks=NULL; c.cap_n=0; c.cap_cap=0; c.dp_tries=256; c.dp_skip=0;
   int32_t *head=(int32_t*)malloc(HSIZE*4);
   int32_t *chain=(int32_t*)malloc((size_t)(n>0?n:1)*4);
   if(!head||!chain){ free(head); free(chain); model_free(m); return -1; }
@@ -259,7 +307,7 @@ int mxna_encode_block(const uint8_t*in,int n,uint8_t*out,int out_cap){
     for(int r=0;r<4;r++){
       int off=m->reps[r];
       if(off>0 && off<=pos){
-        int l=match_len_at(in,n,pos-off,pos,maxlen);
+        int l=match_len_at(in,pos-off,pos,maxlen);
         if(l>=2){ int score=l*8-(r*2+3); if(score>best_score){best_score=score;best_len=l;best_off=off;best_rep=r;} }
       }
     }
@@ -270,7 +318,7 @@ int mxna_encode_block(const uint8_t*in,int n,uint8_t*out,int out_cap){
       while(cand>=0 && tries<CHAIN_TRIES && pos-cand<=WINDOW){
         if(best_len>=maxlen) break;
         if(in[cand+best_len]==in[pos+best_len] || best_len<4){
-          int l=match_len_at(in,n,cand,pos,maxlen);
+          int l=match_len_at(in,cand,pos,maxlen);
           if(l>=4){ int off=pos-cand; int score=l*8-offset_cost(off);
             if(score>best_score){best_score=score;best_len=l;best_off=off;best_rep=-1;} }
         }
@@ -282,11 +330,11 @@ int mxna_encode_block(const uint8_t*in,int n,uint8_t*out,int out_cap){
       /* lazy: literal now if next position has a much better match */
       int nl=0;
       for(int r=0;r<4;r++){ int off=m->reps[r];
-        if(off>0 && off<=pos+1){ int l=match_len_at(in,n,pos+1-off,pos+1,maxlen-1); if(l>nl)nl=l; } }
+        if(off>0 && off<=pos+1){ int l=match_len_at(in,pos+1-off,pos+1,maxlen-1); if(l>nl)nl=l; } }
       if(pos+5<=n){ uint32_t key; memcpy(&key,in+pos+1,4);
         int cand=head[h32(key)&(HSIZE-1)]; int tries=0;
         while(cand>=0 && tries<8 && pos+1-cand<=WINDOW){
-          int l=match_len_at(in,n,cand,pos+1,maxlen-1); if(l>nl)nl=l;
+          int l=match_len_at(in,cand,pos+1,maxlen-1); if(l>nl)nl=l;
           cand=chain[cand]; tries++;
         } }
       if(nl>best_len+1) use_match=0;
@@ -332,7 +380,8 @@ int mxna_encode_block(const uint8_t*in,int n,uint8_t*out,int out_cap){
 int mxna_decode_block(const uint8_t*in,int in_len,uint8_t*out,int out_len){
   Model*m=model_acquire(); if(!m) return -1;
   RCDec dec; rc_dec_init(&dec,in,(size_t)in_len);
-  Coder c; c.m=m; c.enc=NULL; c.dec=&dec;
+  Coder c; c.m=m; c.enc=NULL; c.dec=&dec; c.track_cost=0; c.lit_cost=0; c.rate3=4; c.skip_mask=0; c.lit_mode=0; c.frozen=0; c.cur_pos=0;
+  c.cap_toks=NULL; c.cap_n=0; c.cap_cap=0; c.dp_tries=256; c.dp_skip=0;
   int pos=0;
   while(pos<out_len){
     int fctx=((m->prevb[0]&0xF0)<<4)|(m->prev_match<<3)|(pos&7);
@@ -370,4 +419,1377 @@ int mxna_decode_block(const uint8_t*in,int in_len,uint8_t*out,int out_len){
   return 0;
 }
 
-const char* mxna_version(void){ return "mxna-2.0"; }
+const char* mxna_version(void){ return "mxna-3.0"; }
+
+
+/* ================= neural-arith v3: optimal parser =================
+ * Grammar v3 (token): is_match / literal(expected=rep0 byte) /
+ * is_rep / rep-index+length / length+offset.
+ * Length: tiered coder (low 3b / mid 3b / high slot+extra).
+ * Offset: LZMA-style pos-slot (6-bit tree by length class) + extra
+ * bits; slot>=14 low 4 bits aligned-tree coded, high extra bits
+ * equiprobable. Flags contexted by state (literal/match/rep) x
+ * pos-state x prev-byte class. Flag/length/offset adaptive tables
+ * use rate 5 (measured: slower adaptation = less noisy probs).
+ * Literal mixer: v2 integer context mixer with order-4 and
+ * sparse-order-6 tables dropped (A/B: ratio-neutral, less cache
+ * pressure); match-expected input retained.
+ * Parsers (same grammar, decoder needs no prices):
+ *  - optimal: price-based DP over literal/match/rep tokens, prices
+ *    from a frozen snapshot of the adaptive tables refreshed every
+ *    4 KiB segment + EMA literal class prices (actual literal bit
+ *    costs measured during emission); rep-state carried on the
+ *    best path per position (LZMA optimum-array style).
+ *  - fast: greedy price-scored parser with lazy evaluation.
+ * Match finding: hash6 chain (256 tries, aggressive adaptive
+ * breaks) + hash4 chain (16 tries) for short matches, repeat
+ * offsets, incremental Pareto candidate insertion (cap 16).
+ * A/B-rejected by measurement: hash3 short matches, short-rep
+ * token, candidate reuse, DP length subsets, segment >4 KiB.
+ * Integer-only: Python reference (neural_arith3.py) is bit-exact.
+ */
+#define V3_SEG 4096
+#define V3_DP_LEN_CAP 128
+#define V3_TRIES6 256
+
+typedef struct {
+  uint16_t flag3[1024]; uint16_t len3[1024]; uint16_t off3[8192];
+  int lit_price[2][256];
+  int len_price[274]; /* [len<=273] snapshot prices */
+  int slot_price[4][40];
+  int extra_price[40][20][2];
+  int align_price[16];
+  int direct; /* v4 direct prob storage */
+} PriceSnap;
+
+static int len_class_of(int len){ return len<=2?0:(len==3?1:(len==4?2:3)); }
+static int pos_slot_of(int d){ /* d = offset-1 */
+  if(d<4) return d;
+  int fl=0; while((1<<(fl+1))<=d) fl++;
+  return 2*fl + ((d>>(fl-1))&1);
+}
+
+/* --- coding primitives (encode or decode, identical updates) --- */
+static int code_tree(Coder*c,int list,uint16_t*tab,int base,int bits,int v_in){
+  int node=1;
+  for(int i=bits-1;i>=0;i--){
+    int bit=code_adaptive(c,list,tab,base+node,c->enc?((v_in>>i)&1):0,4);
+    node=(node<<1)|bit;
+  }
+  return node-(1<<bits);
+}
+static int price_tree_d(const uint16_t*tab,int base,int bits,int v,int direct){
+  int node=1,total=0;
+  for(int i=bits-1;i>=0;i--){
+    int bit=(v>>i)&1;
+    total+=bit_price(direct?tab[base+node]:adapt_prob((uint16_t*)tab,base+node),bit);
+    node=(node<<1)|bit;
+  }
+  return total;
+}
+static int code_length3(Coder*c,int len_in){
+  Model*m=c->m;
+  int len=len_in;
+  int hi = code_adaptive(c,NTAB+4,m->len3,0,c->enc?(len>=10):0,4);
+  if(!hi) return code_tree(c,NTAB+4,m->len3,32,3,c->enc?len-2:0)+2;
+  int hi2 = code_adaptive(c,NTAB+4,m->len3,16,c->enc?(len>=18):0,4);
+  if(!hi2) return code_tree(c,NTAB+4,m->len3,160,3,c->enc?len-10:0)+10;
+  int v = c->enc ? len-18 : 0;
+  int slot=0; if(c->enc){ while((1<<(slot+1))<=v+1) slot++; }
+  slot=code_tree(c,NTAB+4,m->len3,288,4,slot);
+  int rem=0;
+  for(int i=slot-1;i>=0;i--){
+    int b=code_adaptive(c,NTAB+4,m->len3,544+slot*16+i,
+                        c->enc?(((v+1-(1<<slot))>>i)&1):0,4);
+    rem=(rem<<1)|b;
+  }
+  return 18 + (1<<slot) - 1 + rem;
+}
+static int price_length3(const PriceSnap*s,int len){
+  int total=bit_price(s->direct?s->len3[0]:adapt_prob((uint16_t*)s->len3,0),len>=10);
+  if(len<10) return total+price_tree_d(s->len3,32,3,len-2,s->direct);
+  total+=bit_price(s->direct?s->len3[16]:adapt_prob((uint16_t*)s->len3,16),len>=18);
+  if(len<18) return total+price_tree_d(s->len3,160,3,len-10,s->direct);
+  int v=len-18; int slot=0; while((1<<(slot+1))<=v+1) slot++;
+  total+=price_tree_d(s->len3,288,4,slot,s->direct);
+  for(int i=slot-1;i>=0;i--)
+    total+=bit_price(s->direct?s->len3[544+slot*16+i]:adapt_prob((uint16_t*)s->len3,544+slot*16+i),
+                     (v+1-(1<<slot))>>i & 1);
+  return total;
+}
+static int code_offset3(Coder*c,int len,int off_in){
+  Model*m=c->m;
+  int d = c->enc ? off_in-1 : 0;
+  int slot = c->enc ? pos_slot_of(d) : 0;
+  slot=code_tree(c,NTAB+5,m->off3,len_class_of(len)*128,6,slot);
+  if(slot<4) return slot+1;
+  int nbits=(slot>>1)-1;
+  int base=((2|(slot&1))<<nbits);
+  int extra = c->enc ? d-base : 0;
+  if(slot>=14){
+    int high=0;
+    for(int i=nbits-1;i>=4;i--){
+      int bit;
+      if(c->enc){ bit=(extra>>i)&1; if(!c->cap_toks) rc_encode(c->enc,bit,2048); }
+      else bit=rc_decode(c->dec,2048);
+      high=(high<<1)|bit;
+    }
+    int node=1; int low=0;
+    for(int i=0;i<4;i++){
+      int bit=code_adaptive(c,NTAB+5,m->off3,4096+node,
+                            c->enc?((extra>>i)&1):0,4);
+      node=(node<<1)|bit;
+      low |= (bit<<i);
+    }
+    if(c->enc) return off_in;
+    return base + (high<<4) + low + 1;
+  }
+  int val=0;
+  for(int i=nbits-1;i>=0;i--){
+    int b=code_adaptive(c,NTAB+5,m->off3,2048+slot*16+i,
+                        c->enc?((extra>>i)&1):0,4);
+    val=(val<<1)|b;
+  }
+  return base+val+1;
+}
+static int price_offset3(const PriceSnap*s,int len,int off){
+  int d=off-1; int slot=pos_slot_of(d);
+  int total=s->slot_price[len_class_of(len)][slot];
+  if(slot<4) return total;
+  int nbits=(slot>>1)-1;
+  int base=((2|(slot&1))<<nbits);
+  int extra=d-base;
+  if(slot>=14)
+    return total + (nbits-4)*256 + s->align_price[extra&15];
+  for(int i=nbits-1;i>=0;i--)
+    total+=s->extra_price[slot][i][(extra>>i)&1];
+  return total;
+}
+static int flag_ctx_match_st(int state,int prevb,int pos){
+  return ((state*4+(pos&3))<<4)|(prevb>>4);
+}
+
+/* emit one token with the real model; updates reps/state/prevb.
+   kind: 0 literal, 1 new match, 2 rep match. Returns bytes consumed. */
+static int emit_token3(Coder*c,const uint8_t*in,int pos,int kind,int len,
+                       int off,int rep,int lit_price[2][256]){
+  Model*m=c->m;
+  int ps=pos&3;
+  int fctx=flag_ctx_match_st(m->state3,m->prevb[0],pos);
+  if(kind==0){
+    code_adaptive(c,NTAB+3,m->flag3,fctx,0,4);
+    int expected=-1;
+    if(m->reps[0]>0 && m->reps[0]<=pos) expected=in[pos-m->reps[0]];
+    int prevb=m->prevb[0];
+    c->track_cost=1; c->lit_cost=0; c->cur_pos=pos;
+    code_literal(c,in[pos],expected);
+    c->track_cost=0;
+    if(lit_price){
+      int eq=(expected>=0 && in[pos]==expected)?1:0;
+      int cls=((prevb>>4)<<4)|(in[pos]>>4);
+      int delta=c->lit_cost-lit_price[eq][cls];
+      lit_price[eq][cls]+= delta>=0 ? (delta>>3) : -((-delta)>>3);
+    }
+    if(c->lit_mode==4) m->prevb[0]=in[pos]; else advance_byte(m,in[pos]);
+    m->state3=0; m->prev_match=0;
+    return 1;
+  }
+  code_adaptive(c,NTAB+3,m->flag3,fctx,1,4);
+  code_adaptive(c,NTAB+3,m->flag3,256+m->state3*4+ps,kind==2,4);
+  if(kind==2){
+    code_tree(c,NTAB+3,m->flag3,288+ps*8,2,rep);
+    code_length3(c,len);
+    int o=m->reps[rep];
+    for(int r=rep;r>0;r--) m->reps[r]=m->reps[r-1];
+    m->reps[0]=o;
+    m->state3=2;
+  } else {
+    code_length3(c,len);
+    code_offset3(c,len,off);
+    m->reps[3]=m->reps[2]; m->reps[2]=m->reps[1];
+    m->reps[1]=m->reps[0]; m->reps[0]=off;
+    m->state3=1;
+  }
+  if(c->lit_mode==4) m->prevb[0]=in[pos+len-1];
+  else for(int i=0;i<len;i++) advance_byte(m,in[pos+i]);
+  m->prev_match=1;
+  return len;
+}
+
+/* --- match finding --- */
+typedef struct {
+  int32_t *head4,*chain4,*head6,*chain6;
+  const uint8_t*in; int n;
+} Finder;
+static uint32_t hash4_at(const uint8_t*in,int pos){
+  uint32_t key; memcpy(&key,in+pos,4); return h32(key)&(HSIZE-1);
+}
+static uint64_t load6(const uint8_t*in,int pos){
+  uint32_t lo; uint16_t hi;
+  memcpy(&lo,in+pos,4); memcpy(&hi,in+pos+4,2);
+  return (uint64_t)lo|((uint64_t)hi<<32);
+}
+static uint32_t hash6_at(const uint8_t*in,int pos){
+  uint64_t key=load6(in,pos);
+  return h32((uint32_t)(key^(key>>32)))&((1<<18)-1);
+}
+static void finder_insert(Finder*f,int pos){
+  if(pos+4<=f->n){ int h=(int)hash4_at(f->in,pos); f->chain4[pos]=f->head4[h]; f->head4[h]=pos; }
+  if(pos+6<=f->n){ int h=(int)hash6_at(f->in,pos); f->chain6[pos]=f->head6[h]; f->head6[h]=pos; }
+}
+static int match_len_fast(const uint8_t*buf,int n,int cand,int pos,int maxlen){
+  int l=0;
+  while(l+8<=maxlen && pos+l+8<=n && cand+l+8<=n){
+    uint64_t a,b; memcpy(&a,buf+cand+l,8); memcpy(&b,buf+pos+l,8);
+    uint64_t x=a^b;
+    if(x){
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__
+      return l + (__builtin_ctzll(x)>>3);
+#else
+      while(l<maxlen && buf[cand+l]==buf[pos+l]) l++;
+      return l;
+#endif
+    }
+    l+=8;
+  }
+  while(l<maxlen && buf[cand+l]==buf[pos+l]) l++;
+  return l;
+}
+typedef struct { int off; int len; int rep; } Cand; /* rep -1 new, 0..3 rep */
+/* Pareto candidates at pos: reps first, then hash6 chain, then
+   hash4 chain. Incremental dominance insertion, cap maxout. */
+static int find_candidates(Finder*f,int pos,const int reps[4],int maxlen,
+                           int tries6,Cand*out,int maxout){
+  const uint8_t*in=f->in; int n=f->n;
+  int w=0;
+  for(int r=0;r<4;r++){
+    int off=reps[r];
+    if(off>0 && off<=pos){
+      int l=match_len_fast(in,n,pos-off,pos,maxlen);
+      if(l>=1 && w<maxout){ out[w].off=off; out[w].len=l; out[w].rep=r; w++; }
+    }
+  }
+  int rep_count=w;
+  int best_new_len=0;
+  if(pos+6<=n && maxlen>=6){
+    int cand=f->head6[hash6_at(in,pos)]; int tries=0;
+    uint64_t kp=load6(in,pos);
+    while(cand>=0 && tries<tries6 && pos-cand<=WINDOW){
+      if(best_new_len>=maxlen) break;
+      if(tries>=16 && best_new_len>=24) break;
+      if(tries>=32 && best_new_len>=8) break;
+      if(tries>=48 && best_new_len>=12) break;
+      if(tries>=64 && best_new_len>=6) break;
+      if(tries>=128) break;
+      if(load6(in,cand)==kp &&
+         (best_new_len<6 || in[cand+best_new_len]==in[pos+best_new_len])){
+        int l=6+match_len_fast(in,n,cand+6,pos+6,maxlen-6);
+        int off=pos-cand;
+        if(l>best_new_len) best_new_len=l;
+        int dominated=0;
+        for(int j=rep_count;j<w;j++)
+          if(out[j].len>=l && out[j].off<=off){ dominated=1; break; }
+        if(!dominated){
+          int ww=rep_count;
+          for(int j=rep_count;j<w;j++)
+            if(!(l>=out[j].len && off<=out[j].off)) out[ww++]=out[j];
+          w=ww;
+          if(w<maxout){ out[w].off=off; out[w].len=l; out[w].rep=-1; w++; }
+        }
+      }
+      cand=f->chain6[cand]; tries++;
+    }
+  }
+  if(pos+4<=n && maxlen>=4){
+    int cand=f->head4[hash4_at(in,pos)]; int tries=0;
+    while(cand>=0 && tries<16 && pos-cand<=WINDOW){
+      if(best_new_len>=maxlen) break;
+      if(tries>=16 && best_new_len>=24) break;
+      uint32_t ka,kb; memcpy(&ka,in+cand,4); memcpy(&kb,in+pos,4);
+      if(ka==kb && (best_new_len<4 || in[cand+best_new_len]==in[pos+best_new_len])){
+        int l=4+match_len_fast(in,n,cand+4,pos+4,maxlen-4);
+        int off=pos-cand;
+        if(l>best_new_len) best_new_len=l;
+        int dominated=0;
+        for(int j=rep_count;j<w;j++)
+          if(out[j].len>=l && out[j].off<=off){ dominated=1; break; }
+        if(!dominated){
+          int ww=rep_count;
+          for(int j=rep_count;j<w;j++)
+            if(!(l>=out[j].len && off<=out[j].off)) out[ww++]=out[j];
+          w=ww;
+          if(w<maxout){ out[w].off=off; out[w].len=l; out[w].rep=-1; w++; }
+        }
+      }
+      cand=f->chain4[cand]; tries++;
+    }
+  }
+  return w;
+}
+
+static void snap_take(PriceSnap*s,Model*m,int lit_price[2][256],int direct){
+  s->direct=direct;
+  memcpy(s->flag3,m->flag3,sizeof(s->flag3));
+  memcpy(s->len3,m->len3,sizeof(s->len3));
+  memcpy(s->off3,m->off3,sizeof(s->off3));
+  memcpy(s->lit_price,lit_price,sizeof(s->lit_price));
+  s->len_price[0]=s->len_price[1]=0;
+  for(int len=2;len<=273;len++) s->len_price[len]=price_length3(s,len);
+  for(int lc=0;lc<4;lc++)
+    for(int slot=0;slot<40;slot++)
+      s->slot_price[lc][slot]=price_tree_d(s->off3,lc*128,6,slot,direct);
+  for(int slot=0;slot<40;slot++)
+    for(int i=0;i<20;i++)
+      for(int b=0;b<2;b++)
+        s->extra_price[slot][i][b]=
+          bit_price(direct?s->off3[2048+slot*16+i]:adapt_prob((uint16_t*)s->off3,2048+slot*16+i),b);
+  for(int v=0;v<16;v++){
+    int node=1,total=0;
+    for(int i=0;i<4;i++){ int bit=(v>>i)&1;
+      total+=bit_price(direct?s->off3[4096+node]:adapt_prob((uint16_t*)s->off3,4096+node),bit);
+      node=(node<<1)|bit; }
+    s->align_price[v]=total;
+  }
+}
+static int snap_len_price(const PriceSnap*s,int len){
+  return len<=273 ? s->len_price[len] : price_length3(s,len);
+}
+static int snap_flag_price(const PriceSnap*s,int idx,int bit){
+  return bit_price(s->direct?s->flag3[idx]:adapt_prob((uint16_t*)s->flag3,idx),bit);
+}
+/* token price excluding the is_match flag, under snapshot */
+static int token_price(const PriceSnap*s,int pos,int state,int kind,int len,
+                       int off,int rep){
+  int ps=pos&3;
+  int total=snap_flag_price(s,256+state*4+ps,kind==2);
+  if(kind==2){
+    total+=price_tree_d(s->flag3,288+ps*8,2,rep,s->direct);
+    total+=snap_len_price(s,len);
+    return total;
+  }
+  total+=snap_len_price(s,len);
+  total+=price_offset3(s,len,off);
+  return total;
+}
+static int literal_price_at(const PriceSnap*s,const uint8_t*in,int pos,
+                            int state,const int reps[4]){
+  int prevb=pos>0?in[pos-1]:0;
+  int expected=(reps[0]>0 && reps[0]<=pos)?in[pos-reps[0]]:-1;
+  int eq=(expected>=0 && in[pos]==expected)?1:0;
+  int cls=((prevb>>4)<<4)|(in[pos]>>4);
+  int total=s->lit_price[eq][cls];
+  total+=snap_flag_price(s,flag_ctx_match_st(state,prevb,pos),0);
+  return total;
+}
+
+static int emit_token4(Coder*c,const uint8_t*in,int pos,int kind,int len,int off,int rep,int lit_price[2][256]);
+/* --- optimal DP over one segment; emits tokens via emit_token3 --- */
+typedef struct { int pos; int kind; int len; int off; int rep; } Token;
+static int encode_segment_optimal(Coder*c,Finder*f,int seg_start,int seg_len,
+                                  int lit_price[2][256]){
+  Model*m=c->m; const uint8_t*in=f->in; int n=f->n;
+  PriceSnap *snap=(PriceSnap*)malloc(sizeof(PriceSnap));
+  int32_t *cost=(int32_t*)malloc((seg_len+1)*4);
+  int32_t *back_off=(int32_t*)malloc((seg_len+1)*4);
+  int16_t *back_len=(int16_t*)malloc((seg_len+1)*2);
+  int8_t *back_kind=(int8_t*)malloc(seg_len+1);
+  int8_t *back_rep=(int8_t*)malloc(seg_len+1);
+  int32_t (*reps_at)[4]=(int32_t(*)[4])malloc((seg_len+1)*16);
+  int8_t *state_at=(int8_t*)malloc(seg_len+1);
+  Token *tokens=(Token*)malloc((seg_len+1)*sizeof(Token));
+  if(!snap||!cost||!back_off||!back_len||!back_kind||!back_rep||!reps_at||!state_at||!tokens){
+    free(snap);free(cost);free(back_off);free(back_len);free(back_kind);
+    free(back_rep);free(reps_at);free(state_at);free(tokens); return -1;
+  }
+  snap_take(snap,m,lit_price,c->lit_mode==4);
+  const int32_t INF=1<<30;
+  for(int i=0;i<=seg_len;i++){ cost[i]=INF; back_kind[i]=0; back_len[i]=1; back_off[i]=0; back_rep[i]=-1; }
+  cost[0]=0; int skip_until=0;
+  for(int r=0;r<4;r++) reps_at[0][r]=m->reps[r];
+  state_at[0]=(int8_t)m->state3;
+  for(int i=0;i<seg_len;i++){
+    int pos=seg_start+i;
+    if(cost[i]>=INF){ finder_insert(f,pos); continue; }
+    int reps[4]; for(int r=0;r<4;r++) reps[r]=reps_at[i][r];
+    int state=state_at[i];
+    int prevb=pos>0?in[pos-1]:0;
+    int match_flag_price=snap_flag_price(
+      snap,flag_ctx_match_st(state,prevb,pos),1);
+    /* literal */
+    {
+      int32_t nc=cost[i]+literal_price_at(snap,in,pos,state,reps);
+      if(nc<cost[i+1]){
+        cost[i+1]=nc; back_kind[i+1]=0; back_len[i+1]=1;
+        back_off[i+1]=0; back_rep[i+1]=-1;
+        for(int r=0;r<4;r++) reps_at[i+1][r]=reps[r];
+        state_at[i+1]=0;
+      }
+    }
+    int maxlen=n-pos; if(maxlen>MAX_MATCH) maxlen=MAX_MATCH;
+    if(maxlen>seg_len-i) maxlen=seg_len-i;
+    Cand cands[16];
+    int ncand;
+    if(c->dp_skip>0 && i<skip_until){
+      ncand=0;
+      for(int r=0;r<4;r++){
+        int off=reps[r];
+        if(off>0&&off<=pos){
+          int l=match_len_fast(in,n,pos-off,pos,maxlen);
+          if(l>=1&&ncand<16){ cands[ncand].off=off; cands[ncand].len=l; cands[ncand].rep=r; ncand++; }
+        }
+      }
+    } else {
+      ncand=find_candidates(f,pos,reps,maxlen,c->dp_tries,cands,16);
+      if(c->dp_skip>0){
+        int bl=0;
+        for(int ci=0;ci<ncand;ci++) if(cands[ci].len>bl) bl=cands[ci].len;
+        if(bl>=c->dp_skip) skip_until=i+bl/2;
+      }
+    }
+    for(int ci=0;ci<ncand;ci++){
+      Cand *cd=&cands[ci];
+      int minlen = cd->rep>=0?2:4;
+      if(cd->len<minlen) continue;
+      int kind = cd->rep>=0?2:1;
+      int lim = cd->len<V3_DP_LEN_CAP?cd->len:V3_DP_LEN_CAP;
+      int off_price[4]={0,0,0,0};
+      if(kind==1) for(int lc=0;lc<4;lc++)
+        off_price[lc]=price_offset3(snap,lc==0?2:(lc==1?3:(lc==2?4:5)),cd->off);
+      int flag_rep_price=snap_flag_price(snap,256+state*4+(pos&3),kind==2);
+      int rep_extra=0;
+      if(kind==2) rep_extra+=price_tree_d(snap->flag3,288+(pos&3)*8,2,cd->rep,snap->direct);
+      for(int len=minlen;len<=lim;len++){
+        int tp=match_flag_price+flag_rep_price+rep_extra+
+          snap_len_price(snap,len)+
+          (kind==1?off_price[len_class_of(len)]:0);
+        int32_t nc=cost[i]+tp;
+        int j=i+len;
+        if(nc<cost[j]){
+          cost[j]=nc; back_kind[j]=(int8_t)kind; back_len[j]=(int16_t)len;
+          back_off[j]=cd->off; back_rep[j]=(int8_t)cd->rep;
+          if(kind==2){
+            int w=0; reps_at[j][w++]=cd->off;
+            for(int r=0;r<4;r++) if(r!=cd->rep) reps_at[j][w++]=reps[r];
+            state_at[j]=2;
+          } else {
+            reps_at[j][0]=cd->off; reps_at[j][1]=reps[0];
+            reps_at[j][2]=reps[1]; reps_at[j][3]=reps[2];
+            state_at[j]=1;
+          }
+        }
+      }
+      if(cd->len>V3_DP_LEN_CAP){
+        int len=cd->len;
+        int tp=match_flag_price+flag_rep_price+rep_extra+
+          snap_len_price(snap,len)+
+          (kind==1?off_price[len_class_of(len)]:0);
+        int32_t nc=cost[i]+tp; int j=i+len;
+        if(nc<cost[j]){
+          cost[j]=nc; back_kind[j]=(int8_t)kind; back_len[j]=(int16_t)len;
+          back_off[j]=cd->off; back_rep[j]=(int8_t)cd->rep;
+          if(kind==2){
+            int w=0; reps_at[j][w++]=cd->off;
+            for(int r=0;r<4;r++) if(r!=cd->rep) reps_at[j][w++]=reps[r];
+            state_at[j]=2;
+          } else {
+            reps_at[j][0]=cd->off; reps_at[j][1]=reps[0];
+            reps_at[j][2]=reps[1]; reps_at[j][3]=reps[2];
+            state_at[j]=1;
+          }
+        }
+      }
+    }
+    finder_insert(f,pos);
+  }
+  int ntok=0; int i=seg_len;
+  while(i>0){
+    int len=back_len[i];
+    tokens[ntok].pos=seg_start+i-len;
+    tokens[ntok].kind=back_kind[i];
+    tokens[ntok].len=len;
+    tokens[ntok].off=back_off[i];
+    tokens[ntok].rep=back_rep[i];
+    ntok++; i-=len;
+  }
+  for(int t=ntok-1;t>=0;t--){
+    if(c->lit_mode==4)
+      emit_token4(c,in,tokens[t].pos,tokens[t].kind,tokens[t].len,
+                  tokens[t].off,tokens[t].rep,lit_price);
+    else
+      emit_token3(c,in,tokens[t].pos,tokens[t].kind,tokens[t].len,
+                  tokens[t].off,tokens[t].rep,lit_price);
+  }
+  free(snap);free(cost);free(back_off);free(back_len);free(back_kind);
+  free(back_rep);free(reps_at);free(state_at);free(tokens);
+  return 0;
+}
+
+/* --- greedy price-scored parser (fast mode), segment snapshots --- */
+static int encode_segment_greedy(Coder*c,Finder*f,int seg_start,int seg_len,
+                                 int lit_price[2][256]){
+  Model*m=c->m; const uint8_t*in=f->in; int n=f->n;
+  PriceSnap *snap=(PriceSnap*)malloc(sizeof(PriceSnap));
+  if(!snap) return -1;
+  snap_take(snap,m,lit_price,c->lit_mode==4);
+  int pos=seg_start; int seg_end=seg_start+seg_len;
+  while(pos<seg_end){
+    int maxlen=n-pos; if(maxlen>MAX_MATCH) maxlen=MAX_MATCH;
+    if(maxlen>seg_end-pos) maxlen=seg_end-pos;
+    Cand cands[16];
+    int ncand=find_candidates(f,pos,m->reps,maxlen,V3_TRIES6,cands,16);
+    int prevb=pos>0?in[pos-1]:0;
+    int match_flag_price=snap_flag_price(
+      snap,flag_ctx_match_st(m->state3,prevb,pos),1);
+    int best_kind=0,best_len=1,best_off=0,best_rep=-1;
+    int best_saving=0;
+    for(int ci=0;ci<ncand;ci++){
+      Cand *cd=&cands[ci];
+      int minlen=cd->rep>=0?2:4;
+      if(cd->len<minlen) continue;
+      int kind=cd->rep>=0?2:1;
+      int lens[6]={minlen,cd->len,4,5,9,17};
+      for(int li=0;li<6;li++){
+        int len=lens[li];
+        if(len<minlen||len>cd->len) continue;
+        int lit_sum=0;
+        for(int k=0;k<len;k++)
+          lit_sum+=literal_price_at(snap,in,pos+k,0,m->reps);
+        int saving=lit_sum-(match_flag_price+
+          token_price(snap,pos,m->state3,kind,len,cd->off,cd->rep));
+        if(saving>best_saving){
+          best_saving=saving;best_kind=kind;best_len=len;
+          best_off=cd->off;best_rep=cd->rep;
+        }
+      }
+    }
+    if(best_kind!=0 && best_len<maxlen && pos+1<seg_end){
+      int nl=0;
+      Cand nc2[16];
+      int nn=find_candidates(f,pos+1,m->reps,maxlen-1,32,nc2,16);
+      for(int ci=0;ci<nn;ci++) if(nc2[ci].len>nl) nl=nc2[ci].len;
+      if(nl>best_len+2){ best_kind=0; best_len=1; }
+    }
+    int consumed=(c->lit_mode==4)
+      ? emit_token4(c,in,pos,best_kind,best_len,best_off,best_rep,lit_price)
+      : emit_token3(c,in,pos,best_kind,best_len,best_off,best_rep,lit_price);
+    for(int k=0;k<consumed;k++) finder_insert(f,pos+k);
+    pos+=consumed;
+  }
+  free(snap);
+  return 0;
+}
+
+/* mode: 0 = fast (greedy), 1 = optimal (DP). Same grammar. */
+int mxna_encode_block_v3(const uint8_t*in,int n,uint8_t*out,int out_cap,
+                         int mode){
+  init_prices();
+  Model*m=model_acquire(); if(!m) return -1;
+  RCEnc enc; enc.low=0; enc.range=0xFFFFFFFFu; enc.out=out;
+  enc.cap=(size_t)out_cap; enc.len=0; enc.cache=0; enc.cache_size=1;
+  Coder c; c.m=m; c.enc=&enc; c.dec=NULL; c.track_cost=0; c.lit_cost=0;
+  c.cap_toks=NULL; c.cap_n=0; c.cap_cap=0; c.dp_tries=256; c.dp_skip=0;
+  c.rate3=5; c.skip_mask=(1<<4)|(1<<5); c.lit_mode=0; c.frozen=0; c.cur_pos=0;
+  Finder f; f.in=in; f.n=n;
+  f.head4=(int32_t*)malloc(HSIZE*4); f.chain4=(int32_t*)malloc((size_t)(n>0?n:1)*4);
+  f.head6=(int32_t*)malloc((1<<18)*4); f.chain6=(int32_t*)malloc((size_t)(n>0?n:1)*4);
+  if(!f.head4||!f.chain4||!f.head6||!f.chain6){
+    free(f.head4);free(f.chain4);free(f.head6);free(f.chain6);
+    model_free(m); return -1;
+  }
+  memset(f.head4,0xFF,HSIZE*4); memset(f.head6,0xFF,(1<<18)*4);
+  int lit_price[2][256];
+  for(int e=0;e<2;e++) for(int i=0;i<256;i++) lit_price[e][i]=2048;
+  int rc=0;
+  for(int start=0;start<n;start+=V3_SEG){
+    int seg_len=n-start<V3_SEG?n-start:V3_SEG;
+    rc = mode==1 ? encode_segment_optimal(&c,&f,start,seg_len,lit_price)
+                 : encode_segment_greedy(&c,&f,start,seg_len,lit_price);
+    if(rc!=0) break;
+    if(enc.len+16>enc.cap){ rc=-2; break; }
+  }
+  if(rc==0) rc_flush(&enc);
+  free(f.head4);free(f.chain4);free(f.head6);free(f.chain6);
+  model_free(m);
+  return rc==0?(int)enc.len:rc;
+}
+
+int mxna_decode_block_v3(const uint8_t*in,int in_len,uint8_t*out,int out_len){
+  Model*m=model_acquire(); if(!m) return -1;
+  RCDec dec; rc_dec_init(&dec,in,(size_t)in_len);
+  Coder c; c.m=m; c.enc=NULL; c.dec=&dec; c.track_cost=0; c.lit_cost=0;
+  c.cap_toks=NULL; c.cap_n=0; c.cap_cap=0; c.dp_tries=256; c.dp_skip=0;
+  c.rate3=5; c.skip_mask=(1<<4)|(1<<5); c.lit_mode=0; c.frozen=0; c.cur_pos=0;
+  int pos=0;
+  while(pos<out_len){
+    int ps=pos&3;
+    int fctx=flag_ctx_match_st(m->state3,m->prevb[0],pos);
+    int is_match=code_adaptive(&c,NTAB+3,m->flag3,fctx,0,4);
+    if(!is_match){
+      int expected=-1;
+      if(m->reps[0]>0 && m->reps[0]<=pos) expected=out[pos-m->reps[0]];
+      int byte=code_literal(&c,0,expected);
+      out[pos]=(uint8_t)byte; advance_byte(m,byte); pos++;
+      m->state3=0; m->prev_match=0;
+      continue;
+    }
+    int is_rep=code_adaptive(&c,NTAB+3,m->flag3,256+m->state3*4+ps,0,4);
+    int off,len;
+    if(is_rep){
+      int rep=code_tree(&c,NTAB+3,m->flag3,288+ps*8,2,0);
+      if(m->reps[rep]<=0){ model_free(m); return -3; }
+      off=m->reps[rep];
+      len=code_length3(&c,0);
+      for(int r=rep;r>0;r--) m->reps[r]=m->reps[r-1];
+      m->reps[0]=off;
+      m->state3=2;
+    } else {
+      len=code_length3(&c,0);
+      off=code_offset3(&c,len,0);
+      if(off<=0||off>pos||off>WINDOW){ model_free(m); return -3; }
+      m->reps[3]=m->reps[2]; m->reps[2]=m->reps[1];
+      m->reps[1]=m->reps[0]; m->reps[0]=off;
+      m->state3=1;
+    }
+    if(len<2||len>MAX_MATCH||pos+len>out_len){ model_free(m); return -3; }
+    for(int i=0;i<len;i++){ out[pos]=out[pos-off]; advance_byte(m,out[pos]); pos++; }
+    m->prev_match=1;
+  }
+  model_free(m);
+  return 0;
+}
+
+
+/* v4 fast decode/encode primitives: direct prob storage (uint16 p,
+   implicit clamp via >>5 update), inlined range coder. Tables are
+   memset to 2048 at block start; no touched-list reset. */
+static inline int rc_dec_bit(RCDec*d,int p1){
+  uint32_t bound=(d->range>>12)*(uint32_t)(4096-p1);
+  int bit;
+  if(d->code>=bound){ bit=1; d->code-=bound; d->range-=bound; }
+  else { bit=0; d->range=bound; }
+  while(d->range<(1u<<24)){
+    d->range<<=8;
+    d->code=(d->code<<8)|(d->pos<d->len?d->in[d->pos++]:0);
+  }
+  return bit;
+}
+static inline int adapt4(Coder*c,uint16_t*tab,int idx,int bit_in){
+  int p=tab[idx]; int bit;
+  if(c->enc){ bit=bit_in; if(!c->cap_toks) rc_encode(c->enc,bit,p); }
+  else bit=rc_dec_bit(c->dec,p);
+  if(c->track_cost && c->enc && tab==c->m->lit4) c->lit_cost+=bit_price(p,bit);
+  if(!c->frozen){
+    int np=p+(((bit<<12)-p)>>5);
+    if(np<32) np=32; else if(np>4064) np=4064;
+    tab[idx]=(uint16_t)np;
+  }
+  return bit;
+}
+static inline int tree4(Coder*c,uint16_t*tab,int base,int bits,int v_in){
+  int node=1;
+  for(int i=bits-1;i>=0;i--){
+    int bit=adapt4(c,tab,base+node,c->enc?((v_in>>i)&1):0);
+    node=(node<<1)|bit;
+  }
+  return node-(1<<bits);
+}
+static int length4(Coder*c,int len_in){
+  Model*m=c->m; int len=len_in;
+  int hi=adapt4(c,m->len3,0,c->enc?(len>=10):0);
+  if(!hi) return tree4(c,m->len3,32,3,c->enc?len-2:0)+2;
+  int hi2=adapt4(c,m->len3,16,c->enc?(len>=18):0);
+  if(!hi2) return tree4(c,m->len3,160,3,c->enc?len-10:0)+10;
+  int v=c->enc?len-18:0; int slot=0;
+  if(c->enc){ while((1<<(slot+1))<=v+1) slot++; }
+  slot=tree4(c,m->len3,288,4,slot);
+  int rem=0;
+  for(int i=slot-1;i>=0;i--){
+    int b=adapt4(c,m->len3,544+slot*16+i,
+                 c->enc?(((v+1-(1<<slot))>>i)&1):0);
+    rem=(rem<<1)|b;
+  }
+  return 18+(1<<slot)-1+rem;
+}
+static int offset4(Coder*c,int len,int off_in){
+  Model*m=c->m;
+  int d=c->enc?off_in-1:0;
+  int slot=c->enc?pos_slot_of(d):0;
+  slot=tree4(c,m->off3,len_class_of(len)*128,6,slot);
+  if(slot<4) return slot+1;
+  int nbits=(slot>>1)-1;
+  int base=((2|(slot&1))<<nbits);
+  int extra=c->enc?d-base:0;
+  if(slot>=14){
+    int high=0;
+    for(int i=nbits-1;i>=4;i--){
+      int bit;
+      if(c->enc){ bit=(extra>>i)&1; if(!c->cap_toks) rc_encode(c->enc,bit,2048); }
+      else bit=rc_dec_bit(c->dec,2048);
+      high=(high<<1)|bit;
+    }
+    int node=1,low=0;
+    for(int i=0;i<4;i++){
+      int bit=adapt4(c,m->off3,4096+node,c->enc?((extra>>i)&1):0);
+      node=(node<<1)|bit; low|=bit<<i;
+    }
+    if(c->enc) return off_in;
+    return base+(high<<4)+low+1;
+  }
+  int val=0;
+  for(int i=nbits-1;i>=0;i--){
+    int b=adapt4(c,m->off3,2048+slot*16+i,c->enc?((extra>>i)&1):0);
+    val=(val<<1)|b;
+  }
+  return base+val+1;
+}
+static int literal4_fast(Coder*c,int byte_in,int expected){
+  Model*m=c->m;
+  int ctx=m->prevb[0]>>4;
+  int base=ctx*768;
+  int node=1,byte=0,mismatch=0;
+  int matched=(m->prev_match && expected>=0);
+  for(int nb=0;nb<8;nb++){
+    int idx=base+node; int match_bit=0;
+    if(matched && !mismatch){
+      match_bit=(expected>>(7-nb))&1;
+      idx=base+256+(match_bit<<8)+node;
+    }
+    int bit=adapt4(c,m->lit4,idx,c->enc?((byte_in>>(7-nb))&1):0);
+    if(matched && !mismatch && bit!=match_bit) mismatch=1;
+    node=(node<<1)|bit; byte=(byte<<1)|bit;
+  }
+  return byte;
+}
+static void v4_tables_init(Model*m){
+  for(int i=0;i<1024;i++){ m->flag3[i]=2048; m->len3[i]=2048; }
+  for(int i=0;i<8192;i++) m->off3[i]=2048;
+  for(int i=0;i<12288;i++) m->lit4[i]=2048;
+}
+static int emit_token4(Coder*c,const uint8_t*in,int pos,int kind,int len,
+                       int off,int rep,int lit_price[2][256]){
+  Model*m=c->m; int ps=pos&3;
+  if(c->cap_toks && c->cap_n<c->cap_cap){
+    Tok*t=&c->cap_toks[c->cap_n++];
+    t->pos=pos; t->kind=kind; t->len=(kind==0?1:len); t->off=off; t->rep=rep;
+    t->state=m->state3; t->prevb=m->prevb[0]; t->prev_match=m->prev_match;
+    t->byte=in[pos];
+    t->expected=(m->reps[0]>0&&m->reps[0]<=pos)?in[pos-m->reps[0]]:-1;
+  }
+  int fctx=flag_ctx_match_st(m->state3,m->prevb[0],pos);
+  if(kind==0){
+    adapt4(c,m->flag3,fctx,0);
+    int expected=-1;
+    if(m->reps[0]>0 && m->reps[0]<=pos) expected=in[pos-m->reps[0]];
+    int prevb=m->prevb[0];
+    c->track_cost=1; c->lit_cost=0; c->cur_pos=pos;
+    literal4_fast(c,in[pos],expected);
+    c->track_cost=0;
+    if(lit_price){
+      int eq=(expected>=0 && in[pos]==expected)?1:0;
+      int cls=((prevb>>4)<<4)|(in[pos]>>4);
+      int delta=c->lit_cost-lit_price[eq][cls];
+      lit_price[eq][cls]+=delta>=0?(delta>>3):-((-delta)>>3);
+    }
+    m->prevb[0]=in[pos]; m->state3=0; m->prev_match=0;
+    return 1;
+  }
+  adapt4(c,m->flag3,fctx,1);
+  adapt4(c,m->flag3,256+m->state3*4+ps,kind==2);
+  if(kind==2){
+    tree4(c,m->flag3,288+ps*8,2,rep);
+    length4(c,len);
+    int o=m->reps[rep];
+    for(int r=rep;r>0;r--) m->reps[r]=m->reps[r-1];
+    m->reps[0]=o; m->state3=2;
+  } else {
+    length4(c,len);
+    offset4(c,len,off);
+    m->reps[3]=m->reps[2]; m->reps[2]=m->reps[1];
+    m->reps[1]=m->reps[0]; m->reps[0]=off;
+    m->state3=1;
+  }
+  m->prevb[0]=in[pos+len-1]; m->prev_match=1;
+  return len;
+}
+
+
+/* Dedicated v4 decoder: local range state, no Coder branches. */
+#define DEC_BIT(tab,idx) ({ \
+  int _p=(tab)[idx]; \
+  uint32_t _bound=(range>>12)*(uint32_t)(4096-_p); \
+  int _bit; \
+  if(code>=_bound){ _bit=1; code-=_bound; range-=_bound; } \
+  else { _bit=0; range=_bound; } \
+  while(range<(1u<<24)){ \
+    range<<=8; code=(code<<8)|(pos_in<in_len?in[pos_in++]:0); \
+  } \
+  { int _np=_p+(((_bit<<12)-_p)>>5); \
+    (tab)[idx]=(uint16_t)(_np<32?32:(_np>4064?4064:_np)); } \
+  _bit; })
+#define DEC_RAW() ({ \
+  uint32_t _bound=(range>>12)*2048u; int _bit; \
+  if(code>=_bound){ _bit=1; code-=_bound; range-=_bound; } \
+  else { _bit=0; range=_bound; } \
+  while(range<(1u<<24)){ \
+    range<<=8; code=(code<<8)|(pos_in<in_len?in[pos_in++]:0); \
+  } \
+  _bit; })
+
+static int decode_block_v4_fast(Model*m,const uint8_t*in,int in_len,
+                                uint8_t*out,int out_len){
+  v4_tables_init(m);
+  uint16_t*flag3=m->flag3,*len3=m->len3,*off3=m->off3,*lit4=m->lit4;
+  uint32_t range=0xFFFFFFFFu,code=0;
+  int pos_in=0;
+  for(int i=0;i<5;i++) code=(code<<8)|(pos_in<in_len?in[pos_in++]:0);
+  int pos=0,state3=0,prev_match=0,prevb=0;
+  int reps[4]={0,0,0,0};
+  while(pos<out_len){
+    int ps=pos&3;
+    int fctx=((state3<<2)|ps)<<4|(prevb>>4);
+    int is_match=DEC_BIT(flag3,fctx);
+    if(!is_match){
+      int expected=(reps[0]>0&&reps[0]<=pos)?out[pos-reps[0]]:-1;
+      int base=(prevb>>4)*768;
+      int node=1,byte=0,mismatch=0;
+      int matched=(prev_match&&expected>=0);
+      for(int nb=0;nb<8;nb++){
+        int idx=base+node,match_bit=0;
+        if(matched&&!mismatch){
+          match_bit=(expected>>(7-nb))&1;
+          idx=base+256+(match_bit<<8)+node;
+        }
+        int bit=DEC_BIT(lit4,idx);
+        if(matched&&!mismatch&&bit!=match_bit) mismatch=1;
+        node=(node<<1)|bit; byte=(byte<<1)|bit;
+      }
+      out[pos]=(uint8_t)byte; prevb=byte; pos++;
+      state3=0; prev_match=0;
+      continue;
+    }
+    int is_rep=DEC_BIT(flag3,256+state3*4+ps);
+    int off,len;
+    if(is_rep){
+      int node=1;
+      node=(node<<1)|DEC_BIT(flag3,288+ps*8+node);
+      node=(node<<1)|DEC_BIT(flag3,288+ps*8+node);
+      int rep=node-4;
+      if(reps[rep]<=0) return -3;
+      off=reps[rep];
+      /* length */
+      if(!DEC_BIT(len3,0)){
+        int nd=1;
+        nd=(nd<<1)|DEC_BIT(len3,32+nd);
+        nd=(nd<<1)|DEC_BIT(len3,32+nd);
+        nd=(nd<<1)|DEC_BIT(len3,32+nd);
+        len=nd-8+2;
+      } else if(!DEC_BIT(len3,16)){
+        int nd=1;
+        nd=(nd<<1)|DEC_BIT(len3,160+nd);
+        nd=(nd<<1)|DEC_BIT(len3,160+nd);
+        nd=(nd<<1)|DEC_BIT(len3,160+nd);
+        len=nd-8+10;
+      } else {
+        int nd=1;
+        for(int i=0;i<4;i++) nd=(nd<<1)|DEC_BIT(len3,288+nd);
+        int slot=nd-16,rem=0;
+        for(int i=slot-1;i>=0;i--)
+          rem=(rem<<1)|DEC_BIT(len3,544+slot*16+i);
+        len=18+(1<<slot)-1+rem;
+      }
+      for(int r=rep;r>0;r--) reps[r]=reps[r-1];
+      reps[0]=off; state3=2;
+    } else {
+      if(!DEC_BIT(len3,0)){
+        int nd=1;
+        nd=(nd<<1)|DEC_BIT(len3,32+nd);
+        nd=(nd<<1)|DEC_BIT(len3,32+nd);
+        nd=(nd<<1)|DEC_BIT(len3,32+nd);
+        len=nd-8+2;
+      } else if(!DEC_BIT(len3,16)){
+        int nd=1;
+        nd=(nd<<1)|DEC_BIT(len3,160+nd);
+        nd=(nd<<1)|DEC_BIT(len3,160+nd);
+        nd=(nd<<1)|DEC_BIT(len3,160+nd);
+        len=nd-8+10;
+      } else {
+        int nd=1;
+        for(int i=0;i<4;i++) nd=(nd<<1)|DEC_BIT(len3,288+nd);
+        int slot=nd-16,rem=0;
+        for(int i=slot-1;i>=0;i--)
+          rem=(rem<<1)|DEC_BIT(len3,544+slot*16+i);
+        len=18+(1<<slot)-1+rem;
+      }
+      int lc=len<=2?0:(len==3?1:(len==4?2:3));
+      int nd=1;
+      for(int i=0;i<6;i++) nd=(nd<<1)|DEC_BIT(off3,lc*128+nd);
+      int slot=nd-64;
+      if(slot<4) off=slot+1;
+      else {
+        int nbits=(slot>>1)-1;
+        int base=((2|(slot&1))<<nbits);
+        if(slot>=14){
+          int high=0;
+          for(int i=nbits-1;i>=4;i--) high=(high<<1)|DEC_RAW();
+          int node=1,low=0;
+          for(int i=0;i<4;i++){
+            int bit=DEC_BIT(off3,4096+node);
+            node=(node<<1)|bit; low|=bit<<i;
+          }
+          off=base+(high<<4)+low+1;
+        } else {
+          int val=0;
+          for(int i=nbits-1;i>=0;i--)
+            val=(val<<1)|DEC_BIT(off3,2048+slot*16+i);
+          off=base+val+1;
+        }
+      }
+      if(off<=0||off>pos||off>WINDOW) return -3;
+      reps[3]=reps[2]; reps[2]=reps[1]; reps[1]=reps[0]; reps[0]=off;
+      state3=1;
+    }
+    if(len<2||len>MAX_MATCH||pos+len>out_len) return -3;
+    if(off>=len) memcpy(out+pos,out+pos-off,(size_t)len);
+    else for(int i=0;i<len;i++) out[pos+i]=out[pos+i-off];
+    pos+=len; prevb=out[pos-1]; prev_match=1;
+  }
+  return 0;
+}
+#undef DEC_BIT
+#undef DEC_RAW
+
+/* ================= neural-arith v4: decode-fast =================
+ * Same token grammar/parsers as v3; literal coder replaced by
+ * matched-byte adaptive binary trees (prev-byte-class context,
+ * direct probability storage), dedicated decoder, memcpy match
+ * copy, no per-byte mixer advance. CaSPAC balanced/fast modes. */
+int mxna_encode_block_v4(const uint8_t*in,int n,uint8_t*out,int out_cap,
+                         int mode){
+  init_prices();
+  Model*m=model_acquire(); if(!m) return -1;
+  RCEnc enc; enc.low=0; enc.range=0xFFFFFFFFu; enc.out=out;
+  enc.cap=(size_t)out_cap; enc.len=0; enc.cache=0; enc.cache_size=1;
+  Coder c; c.m=m; c.enc=&enc; c.dec=NULL; c.track_cost=0; c.lit_cost=0;
+  c.cap_toks=NULL; c.cap_n=0; c.cap_cap=0; c.dp_tries=256; c.dp_skip=0;
+  c.rate3=5; c.skip_mask=(1<<4)|(1<<5);
+  c.lit_mode=4; c.frozen=0; c.cur_pos=0;
+  v4_tables_init(m);
+  Finder f; f.in=in; f.n=n;
+  f.head4=(int32_t*)malloc(HSIZE*4); f.chain4=(int32_t*)malloc((size_t)(n>0?n:1)*4);
+  f.head6=(int32_t*)malloc((1<<18)*4); f.chain6=(int32_t*)malloc((size_t)(n>0?n:1)*4);
+  if(!f.head4||!f.chain4||!f.head6||!f.chain6){
+    free(f.head4);free(f.chain4);free(f.head6);free(f.chain6);
+    model_free(m); return -1;
+  }
+  memset(f.head4,0xFF,HSIZE*4); memset(f.head6,0xFF,(1<<18)*4);
+  int lit_price[2][256];
+  for(int e=0;e<2;e++) for(int i=0;i<256;i++) lit_price[e][i]=2048;
+  int rc=0;
+  for(int start=0;start<n;start+=V3_SEG){
+    int seg_len=n-start<V3_SEG?n-start:V3_SEG;
+    rc = mode==1 ? encode_segment_optimal(&c,&f,start,seg_len,lit_price)
+                 : encode_segment_greedy(&c,&f,start,seg_len,lit_price);
+    if(rc!=0) break;
+    if(enc.len+16>enc.cap){ rc=-2; break; }
+  }
+  if(rc==0) rc_flush(&enc);
+  free(f.head4);free(f.chain4);free(f.head6);free(f.chain6);
+  model_free(m);
+  return rc==0?(int)enc.len:rc;
+}
+
+int mxna_decode_block_v4(const uint8_t*in,int in_len,uint8_t*out,int out_len){
+  Model*m=model_acquire(); if(!m) return -1;
+  int r=decode_block_v4_fast(m,in,in_len,out,out_len);
+  model_free(m);
+  return r;
+}
+
+/* ================= neural-arith v5: causal-snapshot rANS ====
+   CaSPAC entropy layer: per-segment frozen CDFs derived causally from
+   the previous segment's symbol counts (decoder recounts decoded
+   tokens; zero snapshot bytes), optional adaptive-correction rebuilds
+   within the segment. 4 interleaved rANS streams. */
+#define V5_NCTX 51
+#define V5_L (1u<<23)
+typedef struct { uint8_t ctx; uint16_t sym; uint16_t f; uint16_t cum; } Sym5;
+typedef struct {
+  int alpha[V5_NCTX];
+  uint32_t counts[V5_NCTX][256];
+  uint16_t freq[V5_NCTX][256];
+  uint16_t cum[V5_NCTX][257];
+  uint8_t coarse[V5_NCTX][64];
+  uint64_t dirty;
+} Tables5;
+static void tables5_init_alpha(Tables5*t){
+  for(int i=0;i<12;i++) t->alpha[i]=6;
+  for(int i=12;i<44;i++) t->alpha[i]=256;
+  t->alpha[44]=64; t->alpha[45]=64;
+  for(int i=46;i<50;i++) t->alpha[i]=40;
+  t->alpha[50]=16;
+}
+static void tables5_normalize_ctx(Tables5*t,int c){
+    int a=t->alpha[c]; uint64_t total=0;
+    for(int i=0;i<a;i++) total+=t->counts[c][i];
+    if(total==0) total=1;
+    int sum=0;
+    uint64_t scale=((uint64_t)(4096-a)<<20)/total;
+    for(int i=0;i<a;i++){
+      int f=1+(int)(((uint64_t)t->counts[c][i]*scale)>>20);
+      t->freq[c][i]=(uint16_t)f; sum+=f;
+    }
+    if(sum>4096){
+      int excess=sum-4096;
+      for(int i=0;i<a && excess>0;i++){
+        int dec=(int)((uint64_t)excess*t->freq[c][i]/sum);
+        if(dec>t->freq[c][i]-1) dec=t->freq[c][i]-1;
+        t->freq[c][i]-=(uint16_t)dec; excess-=dec;
+      }
+      for(int i=0;i<a && excess>0;i++){
+        if(t->freq[c][i]>1){ t->freq[c][i]--; excess--; }
+      }
+      sum=4096;
+    } else if(sum<4096){
+      int bi=0; uint32_t bc=0;
+      for(int i=0;i<a;i++) if(t->counts[c][i]>=bc){bc=t->counts[c][i];bi=i;}
+      t->freq[c][bi]+=(uint16_t)(4096-sum); sum=4096;
+    }
+    int run=0;
+    for(int i=0;i<a;i++){ t->cum[c][i]=(uint16_t)run; run+=t->freq[c][i]; }
+    t->cum[c][a]=4096;
+    int sym=0;
+    for(int b=0;b<64;b++){
+      while(sym+1<a && t->cum[c][sym+1]<=(b<<6)) sym++;
+      t->coarse[c][b]=(uint8_t)sym;
+    }
+}
+static void tables5_normalize(Tables5*t){
+  for(int c=0;c<V5_NCTX;c++) tables5_normalize_ctx(t,c);
+  t->dirty=0;
+}
+static void tables5_normalize_dirty(Tables5*t){
+  uint64_t d=t->dirty;
+  while(d){ int c=__builtin_ctzll(d); d&=d-1; tables5_normalize_ctx(t,c); }
+  t->dirty=0;
+}
+static void tables5_uniform(Tables5*t){
+  memset(t->counts,0,sizeof(t->counts));
+  for(int c=0;c<V5_NCTX;c++)
+    for(int i=0;i<t->alpha[c];i++) t->counts[c][i]=1;
+}
+/* symbol generation from a token; returns nsym (2 or 3), extra bits via out params */
+static int token_syms5(const Tok*t,Sym5*syms,int*extra_val,int*extra_bits,
+                       int*extra2_val,int*extra2_bits){
+  int type=t->kind==0?0:(t->kind==1?1:2+t->rep);
+  syms[0].ctx=(uint8_t)(t->state*4+(t->pos&3)); syms[0].sym=(uint16_t)type;
+  *extra_bits=0; *extra2_bits=0; *extra_val=0; *extra2_val=0;
+  if(t->kind==0){
+    syms[1].ctx=(uint8_t)(12+((t->prev_match&&t->expected>=0)?16+(t->expected>>4):(t->prevb>>4)));
+    syms[1].sym=(uint16_t)t->byte;
+    return 2;
+  }
+  int lensym=t->len<=64?t->len-2:63;
+  syms[1].ctx=(uint8_t)(t->kind==2?45:44); syms[1].sym=(uint16_t)lensym;
+  if(t->len>64){ *extra_val=t->len-65; *extra_bits=10; }
+  if(t->kind==2) return 2;
+  int d=t->off-1; int slot=pos_slot_of(d);
+  syms[2].ctx=(uint8_t)(46+len_class_of(t->len));
+  syms[2].sym=(uint16_t)slot;
+  if(slot>=14){
+    int nbits=(slot>>1)-1;
+    int base=((2|(slot&1))<<nbits);
+    int extra=d-base;
+    *extra2_val=extra>>4; *extra2_bits=nbits-4;
+    syms[3].ctx=50; syms[3].sym=(uint16_t)(extra&15);
+    return 4;
+  }
+  if(slot>=4){
+    int nbits=(slot>>1)-1;
+    int base=((2|(slot&1))<<nbits);
+    *extra2_val=d-base; *extra2_bits=nbits;
+  }
+  return 3;
+}
+static void count_token5(Tables5*t,const Tok*tok){
+  Sym5 syms[4]; int ev,eb,ev2,eb2;
+  int ns=token_syms5(tok,syms,&ev,&eb,&ev2,&eb2);
+  for(int i=0;i<ns;i++) t->counts[syms[i].ctx][syms[i].sym]++;
+}
+/* tokenize whole block with v4 parser (greedy or optimal), capturing tokens */
+static int tokenize_block5(const uint8_t*in,int n,int mode,Tok**out_toks,int*out_n){
+  init_prices();
+  Model*m=model_acquire(); if(!m) return -1;
+  RCEnc enc; enc.low=0; enc.range=0xFFFFFFFFu; enc.out=NULL;
+  enc.cap=0; enc.len=0; enc.cache=0; enc.cache_size=1;
+  Coder c; c.m=m; c.enc=&enc; c.dec=NULL; c.track_cost=0; c.lit_cost=0;
+  c.rate3=5; c.skip_mask=(1<<4)|(1<<5); c.lit_mode=4;
+  c.frozen=0; c.cur_pos=0; c.dp_tries=256; c.dp_skip=0;
+  if(mode==2){ c.dp_tries=64; }
+  if(mode==3){ c.dp_tries=64; c.dp_skip=24; }
+  if(mode==4){ c.dp_tries=32; c.dp_skip=16; }
+  Tok*toks=(Tok*)malloc(sizeof(Tok)*(size_t)(n+1));
+  if(!toks){ model_free(m); return -1; }
+  c.cap_toks=toks; c.cap_n=0; c.cap_cap=n+1;
+  v4_tables_init(m);
+  Finder f; f.in=in; f.n=n;
+  f.head4=(int32_t*)malloc(HSIZE*4); f.chain4=(int32_t*)malloc((size_t)(n>0?n:1)*4);
+  f.head6=(int32_t*)malloc((1<<18)*4); f.chain6=(int32_t*)malloc((size_t)(n>0?n:1)*4);
+  if(!f.head4||!f.chain4||!f.head6||!f.chain6){
+    free(f.head4);free(f.chain4);free(f.head6);free(f.chain6);free(toks);
+    model_free(m); return -1;
+  }
+  memset(f.head4,0xFF,HSIZE*4); memset(f.head6,0xFF,(1<<18)*4);
+  int lit_price[2][256];
+  for(int e=0;e<2;e++) for(int i=0;i<256;i++) lit_price[e][i]=2048;
+  int rc=0;
+  for(int start=0;start<n;start+=V3_SEG){
+    int seg_len=n-start<V3_SEG?n-start:V3_SEG;
+    rc=mode>=1?encode_segment_optimal(&c,&f,start,seg_len,lit_price)
+              :encode_segment_greedy(&c,&f,start,seg_len,lit_price);
+    if(rc!=0) break;
+  }
+  free(f.head4);free(f.chain4);free(f.head6);free(f.chain6);
+  model_free(m);
+  if(rc!=0){ free(toks); return rc; }
+  *out_toks=toks; *out_n=c.cap_n;
+  return 0;
+}
+static void put32(uint8_t**p,uint32_t v){
+  (*p)[0]=v&255;(*p)[1]=(v>>8)&255;(*p)[2]=(v>>16)&255;(*p)[3]=(v>>24)&255;*p+=4;
+}
+static uint32_t get32(const uint8_t**p){
+  uint32_t v=(*p)[0]|((*p)[1]<<8)|((*p)[2]<<16)|((uint32_t)(*p)[3]<<24);*p+=4;return v;
+}
+/* entropy_variant: 0 causal frozen per segment, 1 causal +
+   adaptive-correction rebuilds every 4096 symbols (shipped).
+   seg_size: output bytes per entropy segment. */
+int mxna_encode_block_v5(const uint8_t*in,int n,uint8_t*out,int out_cap,
+                         int mode,int entropy_variant,int seg_size){
+  Tok*toks=NULL; int ntok=0;
+  int rc=tokenize_block5(in,n,mode,&toks,&ntok);
+  if(rc!=0) return rc;
+  Tables5 *tab=(Tables5*)malloc(sizeof(Tables5));
+  Tables5 *prev=(Tables5*)malloc(sizeof(Tables5));
+  if(!tab||!prev){ free(toks);free(tab);free(prev); return -1; }
+  tables5_init_alpha(tab); tables5_init_alpha(prev);
+  tables5_uniform(prev);
+  uint8_t*op=out; uint8_t*out_end=out+out_cap;
+  int ti=0; int seg_index=0;
+  Sym5*syms=(Sym5*)malloc(sizeof(Sym5)*(size_t)(seg_size*3+16));
+  uint8_t*extra=(uint8_t*)malloc((size_t)seg_size*2+64);
+  uint8_t*stream_buf=(uint8_t*)malloc((size_t)seg_size*2+4096);
+  if(!syms||!extra||!stream_buf){ free(toks);free(tab);free(prev);free(syms);free(extra);free(stream_buf); return -1; }
+  while(ti<ntok){
+    int seg_start_pos=toks[ti].pos;
+    int tj=ti;
+    while(tj<ntok && toks[tj].pos<seg_start_pos+seg_size) tj++;
+    memcpy(tab->counts,prev->counts,sizeof(tab->counts));
+    /* build symbol list + extra bits, forward correction recording */
+    int nsym=0; int extra_len=0; uint32_t bitbuf=0; int bitcnt=0;
+    tables5_normalize(tab);
+    for(int k=ti;k<tj;k++){
+      Sym5 ts[4]; int ev,eb,ev2,eb2;
+      int ns=token_syms5(&toks[k],ts,&ev,&eb,&ev2,&eb2);
+      for(int i=0;i<ns;i++){
+        if(entropy_variant==1 && nsym>0 && (nsym%4096)==0)
+          tables5_normalize_dirty(tab);
+        ts[i].f=tab->freq[ts[i].ctx][ts[i].sym];
+        ts[i].cum=tab->cum[ts[i].ctx][ts[i].sym];
+        syms[nsym++]=ts[i];
+        tab->counts[ts[i].ctx][ts[i].sym]++;
+        tab->dirty|=1ull<<ts[i].ctx;
+      }
+      int vals[2]={ev,ev2}; int bits[2]={eb,eb2};
+      for(int e=0;e<2;e++){
+        if(bits[e]==0) continue;
+        bitbuf|=(uint32_t)vals[e]<<bitcnt; bitcnt+=bits[e];
+        while(bitcnt>=8){ extra[extra_len++]=(uint8_t)(bitbuf&255); bitbuf>>=8; bitcnt-=8; }
+      }
+    }
+    if(bitcnt>0) extra[extra_len++]=(uint8_t)(bitbuf&255);
+    /* rANS encode 4 streams reverse */
+    uint32_t states[4]; int stream_len[4]; uint8_t*stream_ptr[4];
+    int sb_cap=seg_size*2+4096;
+    for(int s=0;s<4;s++){
+      uint32_t x=V5_L;
+      int wp=sb_cap;
+      for(int i=nsym-1;i>=0;i--){
+        if((i&3)!=s) continue;
+        uint32_t f=syms[i].f, cum=syms[i].cum;
+        uint32_t xmax=((V5_L>>12)<<8)*f;
+        while(x>=xmax){ stream_buf[--wp]=(uint8_t)(x&255); x>>=8; }
+        x=((x/f)<<12)+(x%f)+cum;
+      }
+      states[s]=x; stream_len[s]=sb_cap-wp;
+      stream_ptr[s]=stream_buf+wp;
+      /* copy stream to temp holding area per stream: use out directly below
+         requires streams preserved; store in allocated blocks */
+      uint8_t*hold=(uint8_t*)malloc(stream_len[s]>0?stream_len[s]:1);
+      memcpy(hold,stream_ptr[s],stream_len[s]);
+      stream_ptr[s]=hold;
+    }
+    int seg_out_len=(tj<ntok?toks[tj].pos:n)-seg_start_pos;
+    if(op+44+extra_len+stream_len[0]+stream_len[1]+stream_len[2]+stream_len[3]>out_end){
+      for(int s=0;s<4;s++) free(stream_ptr[s]);
+      free(toks);free(tab);free(prev);free(syms);free(extra);free(stream_buf);
+      return -2;
+    }
+    put32(&op,(uint32_t)seg_out_len);
+    put32(&op,(uint32_t)nsym);
+    for(int s=0;s<4;s++) put32(&op,(uint32_t)stream_len[s]);
+    for(int s=0;s<4;s++) put32(&op,states[s]);
+    put32(&op,(uint32_t)extra_len);
+    for(int s=0;s<4;s++){ memcpy(op,stream_ptr[s],stream_len[s]); op+=stream_len[s]; free(stream_ptr[s]); }
+    memcpy(op,extra,extra_len); op+=extra_len;
+    /* prev counts = this segment counts for next segment */
+    memset(prev->counts,0,sizeof(prev->counts));
+    for(int k=ti;k<tj;k++) count_token5(prev,&toks[k]);
+    ti=tj; seg_index++;
+  }
+  free(toks);free(tab);free(prev);free(syms);free(extra);free(stream_buf);
+  return (int)(op-out);
+}
+int mxna_decode_block_v5(const uint8_t*in,int in_len,uint8_t*out,int out_len,
+                         int entropy_variant,int seg_size){
+  Tables5 *tab=(Tables5*)malloc(sizeof(Tables5));
+  Tables5 *prev=(Tables5*)malloc(sizeof(Tables5));
+  if(!tab||!prev){ free(tab);free(prev); return -1; }
+  tables5_init_alpha(tab); tables5_init_alpha(prev);
+  tables5_uniform(prev);
+  const uint8_t*ip=in; const uint8_t*in_end=in+in_len;
+  int pos=0; int seg_index=0;
+  int v5_state3=0,v5_prev_match=0,v5_reps[4]={0,0,0,0};
+  /* per-segment token records for recounting */
+  Tok*seg_toks=(Tok*)malloc(sizeof(Tok)*(size_t)(seg_size+16));
+  if(!seg_toks){ free(tab);free(prev); return -1; }
+  while(pos<out_len){
+    if(ip+44>in_end){ free(tab);free(prev);free(seg_toks); return -3; }
+    int seg_out_len=(int)get32(&ip);
+    int nsym=(int)get32(&ip);
+    int stream_len[4]; uint32_t states[4];
+    for(int s=0;s<4;s++) stream_len[s]=(int)get32(&ip);
+    for(int s=0;s<4;s++) states[s]=get32(&ip);
+    int extra_len=(int)get32(&ip);
+    const uint8_t*stream_ptr[4]; int stream_pos[4]={0,0,0,0};
+    for(int s=0;s<4;s++){ stream_ptr[s]=ip; ip+=stream_len[s]; }
+    const uint8_t*extra_ptr=ip; ip+=extra_len;
+    if(ip>in_end){ free(tab);free(prev);free(seg_toks); return -3; }
+    memcpy(tab->counts,prev->counts,sizeof(tab->counts));
+    tables5_normalize(tab);
+    int sym_index=0;
+    uint32_t bitbuf=0; int bitcnt=0; int extra_pos=0;
+    int seg_end=pos+seg_out_len;
+    int nseg_tok=0;
+    while(pos<seg_end){
+      Tok tok; tok.pos=pos; tok.state=v5_state3;
+      tok.prevb=pos>0?out[pos-1]:0; tok.prev_match=v5_prev_match;
+      /* decode type symbol */
+      if(entropy_variant==1 && sym_index>0 && (sym_index%4096)==0)
+        tables5_normalize_dirty(tab);
+      int s=sym_index&3; uint32_t x=states[s];
+      int ctx=v5_state3*4+(pos&3);
+      int slot=x&4095;
+      int lo=0,hi=tab->alpha[ctx]-1;
+      while(lo<hi){ int mid=(lo+hi+1)/2; if(tab->cum[ctx][mid]<=slot) lo=mid; else hi=mid-1; }
+      int type=lo;
+      x=tab->freq[ctx][type]*((x>>12))+(slot-tab->cum[ctx][type]);
+      while(x<V5_L){ x=(x<<8)|(stream_pos[s]<stream_len[s]?stream_ptr[s][stream_pos[s]++]:0); }
+      states[s]=x; sym_index++;
+      tab->counts[ctx][type]++; tab->dirty|=1ull<<ctx;
+      if(type==0){
+        tok.kind=0; tok.len=1; tok.off=0; tok.rep=-1;
+        if(entropy_variant==1 && sym_index>0 && (sym_index%4096)==0)
+          tables5_normalize_dirty(tab);
+        s=sym_index&3; x=states[s];
+        { int expb=(v5_reps[0]>0&&v5_reps[0]<=pos)?out[pos-v5_reps[0]]:-1;
+          tok.expected=expb;
+          ctx=12+((v5_prev_match&&expb>=0)?16+(expb>>4):((pos>0?out[pos-1]:0)>>4)); }
+        slot=x&4095; lo=tab->coarse[ctx][slot>>6];
+        while(tab->cum[ctx][lo+1]<=slot) lo++;
+        int byte=lo;
+        x=tab->freq[ctx][byte]*((x>>12))+(slot-tab->cum[ctx][byte]);
+        while(x<V5_L){ x=(x<<8)|(stream_pos[s]<stream_len[s]?stream_ptr[s][stream_pos[s]++]:0); }
+        states[s]=x; sym_index++;
+        tab->counts[ctx][byte]++; tab->dirty|=1ull<<ctx;
+        tok.byte=byte;
+        out[pos++]=(uint8_t)byte;
+        v5_state3=0; v5_prev_match=0;
+      } else {
+        int rep=type>=2?type-2:-1;
+        tok.kind=type==1?1:2; tok.rep=rep;
+        if(entropy_variant==1 && sym_index>0 && (sym_index%4096)==0)
+          tables5_normalize_dirty(tab);
+        s=sym_index&3; x=states[s]; ctx=(type==1?44:45); slot=x&4095; lo=tab->coarse[ctx][slot>>6];
+        while(tab->cum[ctx][lo+1]<=slot) lo++;
+        int lensym=lo;
+        x=tab->freq[ctx][lensym]*((x>>12))+(slot-tab->cum[ctx][lensym]);
+        while(x<V5_L){ x=(x<<8)|(stream_pos[s]<stream_len[s]?stream_ptr[s][stream_pos[s]++]:0); }
+        states[s]=x; sym_index++;
+        tab->counts[ctx][lensym]++; tab->dirty|=1ull<<ctx;
+        int len;
+        if(lensym<63) len=lensym+2;
+        else {
+          while(bitcnt<10){ bitbuf|=(uint32_t)(extra_pos<extra_len?extra_ptr[extra_pos++]:0)<<bitcnt; bitcnt+=8; }
+          len=65+(bitbuf&1023); bitbuf>>=10; bitcnt-=10;
+        }
+        tok.len=len; tok.byte=out[pos];
+        int off;
+        if(type>=2){
+          if(v5_reps[rep]<=0){ free(tab);free(prev);free(seg_toks); return -3; }
+          off=v5_reps[rep];
+          for(int r=rep;r>0;r--) v5_reps[r]=v5_reps[r-1];
+          v5_reps[0]=off; v5_state3=2;
+        } else {
+          if(entropy_variant==1 && sym_index>0 && (sym_index%4096)==0)
+            tables5_normalize_dirty(tab);
+          s=sym_index&3; x=states[s]; ctx=46+len_class_of(len); slot=x&4095; lo=tab->coarse[ctx][slot>>6];
+          while(tab->cum[ctx][lo+1]<=slot) lo++;
+          int oslot=lo;
+          x=tab->freq[ctx][oslot]*((x>>12))+(slot-tab->cum[ctx][oslot]);
+          while(x<V5_L){ x=(x<<8)|(stream_pos[s]<stream_len[s]?stream_ptr[s][stream_pos[s]++]:0); }
+          states[s]=x; sym_index++;
+          tab->counts[ctx][oslot]++; tab->dirty|=1ull<<ctx;
+          if(oslot<4) off=oslot+1;
+          else if(oslot>=14){
+            int nbits=(oslot>>1)-1;
+            int base=((2|(oslot&1))<<nbits);
+            while(bitcnt<nbits-4){ bitbuf|=(uint32_t)(extra_pos<extra_len?extra_ptr[extra_pos++]:0)<<bitcnt; bitcnt+=8; }
+            int high=bitbuf&((1u<<(nbits-4))-1); bitbuf>>=(nbits-4); bitcnt-=(nbits-4);
+            if(entropy_variant==1 && sym_index>0 && (sym_index%4096)==0)
+              tables5_normalize_dirty(tab);
+            s=sym_index&3; x=states[s]; ctx=50; slot=x&4095; lo=tab->coarse[ctx][slot>>6];
+            while(tab->cum[ctx][lo+1]<=slot) lo++;
+            int low=lo;
+            x=tab->freq[ctx][low]*((x>>12))+(slot-tab->cum[ctx][low]);
+            while(x<V5_L){ x=(x<<8)|(stream_pos[s]<stream_len[s]?stream_ptr[s][stream_pos[s]++]:0); }
+            states[s]=x; sym_index++;
+            tab->counts[ctx][low]++; tab->dirty|=1ull<<ctx;
+            off=base+(high<<4)+low+1;
+          } else {
+            int nbits=(oslot>>1)-1;
+            int base=((2|(oslot&1))<<nbits);
+            while(bitcnt<nbits){ bitbuf|=(uint32_t)(extra_pos<extra_len?extra_ptr[extra_pos++]:0)<<bitcnt; bitcnt+=8; }
+            int extra=bitbuf&((1u<<nbits)-1); bitbuf>>=nbits; bitcnt-=nbits;
+            off=base+extra+1;
+          }
+          if(off<=0||off>pos||off>WINDOW){ free(tab);free(prev);free(seg_toks); return -3; }
+          v5_reps[3]=v5_reps[2]; v5_reps[2]=v5_reps[1];
+          v5_reps[1]=v5_reps[0]; v5_reps[0]=off; v5_state3=1;
+        }
+        tok.off=off;
+        if(len<2||len>MAX_MATCH||pos+len>out_len){ free(tab);free(prev);free(seg_toks); return -3; }
+        if(off>=len) memcpy(out+pos,out+pos-off,(size_t)len);
+        else for(int i=0;i<len;i++) out[pos+i]=out[pos+i-off];
+        pos+=len; v5_prev_match=1;
+      }
+      seg_toks[nseg_tok++]=tok;
+      if(sym_index>nsym+4){ free(tab);free(prev);free(seg_toks); return -3; }
+    }
+    if(sym_index!=nsym){ free(tab);free(prev);free(seg_toks); return -3; }
+    memset(prev->counts,0,sizeof(prev->counts));
+    for(int k=0;k<nseg_tok;k++) count_token5(prev,&seg_toks[k]);
+    seg_index++;
+  }
+  free(tab);free(prev);free(seg_toks);
+  return pos==out_len?0:-3;
+}

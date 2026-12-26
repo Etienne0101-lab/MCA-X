@@ -288,13 +288,13 @@ def run_benchmark(root=".") -> dict:
 def codec_parity_benchmark(corpus: bytes | None = None,
                            sizes=(8192, 65536, 262144, 1048576),
                            repeats=5) -> dict:
-    """Neural-arith v2 vs lzma preset 6/1, zstd, bz2 on identical real
+    """Neural-arith v2/v3 vs lzma preset 6/1, zstd, bz2 on identical real
     inputs: ratio, encode/decode ms + MB/s (median, warmup), exactness,
     peak RSS. Corpus: MCA_X_BENCH_CORPUS file if set (e.g. SciFact
     text), else distinct repo docs+code+tests concatenated."""
     import bz2 as bz2_mod
     import lzma as lzma_mod
-    from . import neural_arith2
+    from . import neural_arith2, neural_arith3, neural_arith4
     source = "repo docs+code+tests (distinct)"
     if corpus is None and os.environ.get("MCA_X_BENCH_CORPUS"):
         with open(os.environ["MCA_X_BENCH_CORPUS"], "rb") as f:
@@ -327,9 +327,28 @@ def codec_parity_benchmark(corpus: bytes | None = None,
         contenders = [
             ("neural-arith-v2", lambda d=data: neural_arith2.encode_v2(d)[0],
              lambda c, n=len(data): neural_arith2.decode_v2(c)),
-            ("neural-arith-v2-parallel",
-             lambda d=data: neural_arith2.encode_v2(d, parallel=True)[0],
-             lambda c: neural_arith2.decode_v2(c)),
+            ("neural-arith-v3-fast",
+             lambda d=data: neural_arith3.encode_v3(d, mode="fast")[0],
+             lambda c: neural_arith3.decode_v3(c)),
+            ("neural-arith-v3-optimal",
+             lambda d=data: neural_arith3.encode_v3(d, mode="optimal")[0],
+             lambda c: neural_arith3.decode_v3(c)),
+            ("neural-arith-v4-fast",
+             lambda d=data: neural_arith4.encode_v4(d, mode="fast")[0],
+             lambda c: neural_arith4.decode_v4(c)),
+            ("neural-arith-v4-balanced",
+             lambda d=data: neural_arith4.encode_v4(d, mode="balanced")[0],
+             lambda c: neural_arith4.decode_v4(c)),
+            ("neural-arith-v5-decode-fast",
+             lambda d=data: neural_arith4.encode_v5(d, mode="decode-fast")[0],
+             lambda c: neural_arith4.decode_v5(c)),
+            ("neural-arith-v5-accel",
+             lambda d=data: neural_arith4.encode_v5(d, mode="accel")[0],
+             lambda c: neural_arith4.decode_v5(c)),
+            ("neural-arith-v5-decode-fast-parallel",
+             lambda d=data: neural_arith4.encode_v5(
+                 d, mode="decode-fast", parallel=True)[0],
+             lambda c: neural_arith4.decode_v5(c)),
             ("lzma6", lambda d=data: lzma_mod.compress(d, preset=6),
              lambda c: lzma_mod.decompress(c)),
             ("lzma1", lambda d=data: lzma_mod.compress(d, preset=1),
@@ -367,10 +386,19 @@ def codec_parity_benchmark(corpus: bytes | None = None,
                 "decode_mb_s": round(size / (dec_ms / 1000) / 1e6, 2),
                 "exact": back == data,
             })
+    gates = []
+    for size in sizes:
+        size_rows = [r for r in rows
+                     if r.get("size") == size and r.get("available")]
+        if size_rows:
+            gate = codecs.neural_archival_gate(size_rows)
+            gate["size"] = size
+            gates.append(gate)
     return {"corpus_source": source, "corpus_bytes": len(corpus),
-            "native": neural_arith2.native_status(),
+            "native": neural_arith4.native_status(),
             "peak_rss_mb": round(resource.getrusage(
                 resource.RUSAGE_SELF).ru_maxrss / 1024, 1),
+            "gates": gates,
             "rows": rows}
 
 
@@ -393,6 +421,15 @@ def main():
                       f"enc={r['encode_ms']:.1f}ms ({r['encode_mb_s']:.2f} MB/s) "
                       f"dec={r['decode_ms']:.1f}ms ({r['decode_mb_s']:.2f} MB/s) "
                       f"exact={r['exact']}")
+        for g in result.get("gates", []):
+            print(f"  gate {g['size']}: eligible={g['eligible']} "
+                  f"ratio_pass={g.get('ratio_pass')} "
+                  f"encode_pass={g.get('encode_pass')} ({g['reason']})")
+            for mname, m in g.get("modes", {}).items():
+                print(f"    {mname}: ratio_pass={m['ratio_pass']} "
+                      f"encode_pass={m['encode_pass']} "
+                      f"decode_pass={m['decode_pass']} "
+                      f"triple={m['triple_pass']}")
         return
     result = run_benchmark()
     if "--json" in sys.argv:

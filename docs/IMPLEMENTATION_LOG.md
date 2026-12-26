@@ -98,3 +98,29 @@ Research doc `docs/NEURAL_CODEC_RESEARCH.md`; integer context-mixing
 Python reference, parallel 1 MiB blocks, v1 legacy decode, gated
 ARCHIVAL candidate. Encode beats lzma6 at 64 KB+ (SciFact), ratio
 trails 3-9% — gate not passed, ARCHIVAL stays lzma. 190 tests.
+
+## v0.7.0 — neural-arith v3 optimal parser (2026-12-25)
+Price-based DP optimal parser (segment-frozen price snapshot,
+EMA literal prices, rep-state on best path) + fast greedy mode,
+grammar v3 (tiered length, pos-slot offset + aligned low bits,
+rate-5 tables, hash6/hash4 finder). Optimal ratio >= lzma6 on
+SciFact 8 KB-1 MB, tied on docs 64-256 KB, ~2x slower encode;
+fast mode lzma6-class encode speed, ratio below. Joint gate not
+passed broadly: ARCHIVAL stays lzma, neural-arith candidate
+explicit-only. Bit-exact Python reference, v1/v2 legacy decode.
+199 tests (9 new v3). A/B evidence in NEURAL_CODEC_RESEARCH.md,
+tables in BENCHMARKS.md.
+
+## v0.7.0 CaSPAC decode-fast modes (2026-12-25)
+CaSPAC (Causal Snapshot-Priced Adaptive-Correction): causal
+encoder-only price snapshots + EMA correction (v3/v4), causal
+CDF snapshots with zero stored bytes + 4096-symbol correction
+rebuilds (v5 rANS), accelerated DP (tries 32, dominant-match
+finder skip), matched-literal trees + dedicated decoder (v4).
+Modes optimal/balanced/fast/decode-fast/accel are the measured
+Pareto frontier; triple gate (ratio+encode+decode vs lzma6)
+not passed by any mode, ARCHIVAL stays lzma. Bit-exact Python
+reference (`neural_arith4.py`), v1-v5 legacy decode, corruption
+refusal tests. 206 tests (7 new v4/v5). KVTC test fixture made
+independent of mutable docs. Design/ablation in
+NEURAL_CODEC_RESEARCH.md, tables in BENCHMARKS.md.
