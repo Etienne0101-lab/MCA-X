@@ -168,3 +168,15 @@ unchanged.
   screening/path-choice, gate tiers (parity vs superiority),
   CI-safe encode-superiority floor; ASAN/UBSAN clean incl.
   200-flip corrupt sweep per mode (docs64/SciFact256).
+
+- v0.10.0 neural-arith v8 unified: exact round-trips all modes
+  (edge cases incl. random/all-bytes/0xF2 runs/docs), Python
+  <->native byte identity (incl. 64 KB + repetitive LZP path),
+  v1-v7 legacy decode via registry, corruption/truncation/
+  bad-version/selector-region refusal, parallel=serial
+  (1.5 MB), screening/path-choice (text ctx-bwt, repetitive
+  lzp+ctx-bwt), LZP round-trip/refusal, gate tiers, CI-safe
+  encode-superiority + decode-parity floors; ASAN/UBSAN clean
+  incl. 200-flip corrupt sweep per mode (docs64/SciFact256/
+  repetitive64) + truncations. Full suite 230 tests
+  (224 pass locally, 6 Postgres CI-gated skips).

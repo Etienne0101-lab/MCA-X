@@ -65,13 +65,16 @@ tested).
 Real codecs: identity, zlib, gzip, bz2, lzma, structured-json (columnar
 transform, byte-exact), delta, zstd (extra or system binary), openzl
 (optional extra; in production image by default), neural-arith
-v7 unified BWT+SA hybrid + legacy v6/v3/v4/v5 modes
+v8 unified clustered-CDF BWT + screened LZP+BWT + SA-candidate
+LZ + legacy v7/v6/v3/v4/v5 modes
 (experimental-archival, explicit request only, never
 profile-selected; lzma6 is the basement benchmark — encode
-soars 2.6-4.4x and SciFact ratio soars at 256 KB/1 MB, parity
-gate passes at 64 KB both corpora, superiority gate
+2.3-3.3x, SciFact ratio +2.8/+5.0/+7.8%, docs ratio
++0.3/+0.4%, decode 1.46-1.57x at 64 KB and 1.0-1.2x larger,
+parity gate passes >=64 KB both corpora, superiority gate
 (ratio+3%/encode 1.5x/decode 1.25x) not passed broadly, so
-ARCHIVAL stays lzma, see BENCHMARKS.md v0.9.0),
+ARCHIVAL stays lzma, see BENCHMARKS.md v0.10.0 and
+docs/AUTOPOIETIC_CODEC.md),
 vector-quant (lossy, derivatives only). Each declares
 licence, data types, lossiness, platforms, hardware, complexity,
 reconstruction needs, limitations, compatibility. Policy: exact

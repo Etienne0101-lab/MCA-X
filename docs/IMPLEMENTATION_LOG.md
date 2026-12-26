@@ -143,3 +143,20 @@ ratio soars 256 KB/1 MB, docs ratio parity-class, decode
 parity-class 64 KB only; superiority gate not passed broadly,
 ARCHIVAL stays lzma. Ablations/citations in
 NEURAL_CODEC_RESEARCH.md v0.9.0, tables in BENCHMARKS.md.
+
+## v0.10.0 — neural-arith v8 clustered-CDF BWT + LZP (2026-12-26)
+Unified v8 shipped (format 8, default neural): two-pass
+clustered CDF tables (W128, K=1/4/8 by nsyms, integer
+cross-entropy clustering, 6-bit quanta, 3-bit selectors),
+screened LZP+BWT path (transformed <90% of input, actual-size
+choice; ablation ratio-neutral on text, wins repetitive),
+SA-candidate LZ path retained, cheaper decode (alias lookup,
+8-stream unrolled rANS, SIMD inverse MTF, packed LF chains).
+Encode 2.3-3.3x lzma6, SciFact ratio +2.8/+5.0/+7.8%, docs
+ratio +0.3/+0.4%, decode 1.46-1.57x at 64 KB, 1.0-1.2x
+larger; parity passes >=64 KB both corpora, superiority not
+broadly, ARCHIVAL stays lzma, 0.10.0 not 1.0.0. Autopoietic
+viability + inheritance prototype (viable, ratio-neutral,
+~4x less clustering time) + evolved-quanta drop + honest 3x
+bounds in docs/AUTOPOIETIC_CODEC.md. Ablations in
+NEURAL_CODEC_RESEARCH.md v0.10.0, tables in BENCHMARKS.md.

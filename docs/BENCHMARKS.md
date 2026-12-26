@@ -681,3 +681,100 @@ corpora — first single mode to do so — superiority gate does
 not pass broadly, so ARCHIVAL stays lzma and neural-arith
 remains explicit-request only. No soaring claim beyond the
 measured rows above.
+
+## v0.10.0 neural-arith v8 vs lzma6 basement (2026-12-26, dev VM)
+
+Unified v8: two-pass clustered-CDF BWT (W128, K=1/4/8 stored
+prototype tables, 3-bit selectors) + screened LZP+BWT path +
+SA-candidate LZ path, actual-size choice. Median-of-5 with
+warmup, exact-verified, single-thread, native mxna-6.0.
+Docs corpus: distinct repo docs+code+tests, 1,016,004 bytes at
+measurement (1 MB row skipped, not padded). SciFact corpus:
+7,783,563 bytes fetched at eval time. zstd via CLI (process
+timing caveat at small sizes). Reproduce:
+`python3 -m mca_x.mxmf.benchmark --codec-parity` and with
+`MCA_X_BENCH_CORPUS=/tmp/scifact.txt`.
+
+| Corpus/size | Codec | Ratio | Enc MB/s | Dec MB/s |
+|---|---|---:|---:|---:|
+| docs 8 KB | neural-arith-v8-unified | 2.041 | 5.55 | 66.01 |
+| docs 8 KB | neural-arith-v7-unified | 2.074 | 7.20 | 39.44 |
+| docs 8 KB | lzma6 | 2.090 | 3.07 | 25.86 |
+| docs 8 KB | lzma9e | 2.083 | 0.15 | 26.37 |
+| docs 8 KB | bz2-9 | 2.106 | 5.13 | 14.91 |
+| docs 8 KB | zstd19-cli | 2.116 | 0.10 | 3.19 |
+| docs 64 KB | neural-arith-v8-unified | 2.851 | 6.46 | 43.91 |
+| docs 64 KB | neural-arith-v8-bwt | 2.851 | 8.82 | 44.66 |
+| docs 64 KB | neural-arith-v8-lzp-bwt | 2.842 | 7.59 | 38.12 |
+| docs 64 KB | neural-arith-v7-unified | 2.845 | 7.93 | 32.82 |
+| docs 64 KB | lzma6 | 2.843 | 2.76 | 21.83 |
+| docs 64 KB | lzma9e | 2.842 | 0.88 | 28.63 |
+| docs 64 KB | bz2-9 | 2.902 | 8.53 | 18.90 |
+| docs 64 KB | zstd19-cli | 2.738 | 0.63 | 27.62 |
+| docs 256 KB | neural-arith-v8-unified | 3.433 | 6.34 | 44.18 |
+| docs 256 KB | neural-arith-v8-bwt | 3.433 | 8.52 | 44.91 |
+| docs 256 KB | neural-arith-v8-lzp-bwt | 3.422 | 7.49 | 39.47 |
+| docs 256 KB | neural-arith-v7-unified | 3.380 | 7.64 | 30.56 |
+| docs 256 KB | lzma6 | 3.412 | 2.56 | 36.84 |
+| docs 256 KB | lzma9e | 3.412 | 1.66 | 35.79 |
+| docs 256 KB | bz2-9 | 3.441 | 9.09 | 19.56 |
+| docs 256 KB | zstd19-cli | 3.307 | 1.40 | 68.05 |
+| SciFact 8 KB | neural-arith-v8-unified | 2.404 | 6.79 | 72.88 |
+| SciFact 8 KB | neural-arith-v7-unified | 2.434 | 8.05 | 47.00 |
+| SciFact 8 KB | lzma6 | 2.453 | 2.68 | 32.34 |
+| SciFact 8 KB | lzma9e | 2.450 | 0.16 | 33.61 |
+| SciFact 8 KB | bz2-9 | 2.500 | 5.12 | 17.12 |
+| SciFact 8 KB | zstd19-cli | 2.508 | 0.11 | 3.45 |
+| SciFact 64 KB | neural-arith-v8-unified | 3.054 | 6.37 | 45.78 |
+| SciFact 64 KB | neural-arith-v8-bwt | 3.054 | 8.39 | 44.91 |
+| SciFact 64 KB | neural-arith-v8-lzp-bwt | 3.045 | 7.16 | 39.38 |
+| SciFact 64 KB | neural-arith-v7-unified | 3.045 | 7.59 | 32.55 |
+| SciFact 64 KB | lzma6 | 2.970 | 2.67 | 32.20 |
+| SciFact 64 KB | lzma9e | 2.963 | 0.91 | 30.59 |
+| SciFact 64 KB | bz2-9 | 3.096 | 8.07 | 19.59 |
+| SciFact 64 KB | zstd19-cli | 2.928 | 0.60 | 9.35 |
+| SciFact 256 KB | neural-arith-v8-unified | 3.461 | 5.83 | 45.02 |
+| SciFact 256 KB | neural-arith-v8-bwt | 3.461 | 7.24 | 44.78 |
+| SciFact 256 KB | neural-arith-v8-lzp-bwt | 3.448 | 6.99 | 37.10 |
+| SciFact 256 KB | neural-arith-v7-unified | 3.426 | 7.75 | 32.93 |
+| SciFact 256 KB | lzma6 | 3.295 | 2.26 | 35.84 |
+| SciFact 256 KB | lzma9e | 3.290 | 1.59 | 36.09 |
+| SciFact 256 KB | bz2-9 | 3.482 | 8.80 | 18.64 |
+| SciFact 256 KB | zstd19-cli | 3.238 | 1.32 | 77.24 |
+| SciFact 1 MB | neural-arith-v8-unified | 3.976 | 5.90 | 44.26 |
+| SciFact 1 MB | neural-arith-v8-bwt | 3.976 | 8.22 | 45.15 |
+| SciFact 1 MB | neural-arith-v8-lzp-bwt | 3.961 | 7.07 | 39.83 |
+| SciFact 1 MB | neural-arith-v7-unified | 3.922 | 7.53 | 31.53 |
+| SciFact 1 MB | lzma6 | 3.687 | 1.88 | 43.46 |
+| SciFact 1 MB | lzma9e | 3.684 | 1.73 | 42.11 |
+| SciFact 1 MB | bz2-9 | 3.837 | 8.25 | 17.27 |
+| SciFact 1 MB | zstd19-cli | 3.625 | 1.86 | 191.76 |
+
+Unified v8 margins vs lzma6 basement:
+
+| Corpus/size | Ratio margin | Encode | Decode | Parity | Superiority |
+|---|---:|---:|---:|---|---|
+| docs 8 KB | -2.3% | 1.80x | 2.67x | no | no |
+| docs 64 KB | +0.3% | 2.34x | 2.01x | **yes** | no |
+| docs 256 KB | +0.6% | 2.48x | 1.20x | **yes** | no |
+| SciFact 8 KB | -2.0% | 2.52x | 2.27x | no | no |
+| SciFact 64 KB | +2.8% | 2.39x | 1.42x | **yes** | no |
+| SciFact 256 KB | +5.0% | 2.58x | 1.26x | **yes** | **yes** |
+| SciFact 1 MB | +7.8% | 3.14x | 1.02x | **yes** | no |
+
+Decode MB/s has run-to-run variance (lzma6 docs64 decode
+21.8-29.0 MB/s across runs this round; v8 decode stable
+41-46 MB/s at >=64 KB). Verdict: encode superiority floor
+passed everywhere (3x class at SciFact 1 MB); SciFact ratio
+soars at 256 KB/1 MB and nearly at 64 KB, beating bz2-9
+ratio at 1 MB with 2.6x bz2 decode; docs ratio parity-plus
+only (bz2-9 still ahead docs); decode superiority passed at
+64 KB both corpora and SciFact 256 KB this run, missed at
+docs 256 KB (1.20x) and SciFact 1 MB (1.02x). Parity gate
+passes >=64 KB both corpora; superiority gate passes at
+SciFact 256 KB but NOT broadly — ARCHIVAL stays lzma,
+version 0.10.0 not 1.0.0. LZP ablation: ratio-neutral on
+text at all parameters, kept screened for repetitive data
+(64 KB repeated docs: lzp+ctx-bwt 3974 B payload vs ctx-bwt
+5687 B). Autopoietic viability + honest 3x bounds:
+docs/AUTOPOIETIC_CODEC.md.

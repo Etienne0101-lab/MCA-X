@@ -420,3 +420,94 @@ superiority gate not passed broadly — ARCHIVAL stays lzma.
 Next bottleneck: BWT symbol decode cost and docs-corpus
 ratio (LZP-style prefilter before BWT, as in bzip3, is the
 named next lever; not implemented, not claimed).
+
+## v0.10.0 — LZP prefilter + cheaper BWT decode + clustered CDFs
+
+Stephen's round: LZP prefilter before BWT (docs ratio) + cheaper
+BWT symbol decode (decode >= 1.25x lzma6 all sizes), superiority
+gate ratio +3% / encode 1.5x / decode 1.25x vs lzma6 basement.
+Plus folded commission: biomimetic autopoiesis viability +
+honest 3x analysis (docs/AUTOPOIETIC_CODEC.md).
+
+### Research citations
+- bzip3 pipeline: optional LZP preprocessing before BWT +
+  order-0 context-mixing arithmetic coder; LZP dictionary
+  2^18 entries, min match 40, 0xF2 match marker, context hash
+  (ctx>>15 ^ ctx ^ ctx>>3) & mask; LZP applied only if it
+  reduces block size. https://deepwiki.com/iczelia/bzip3/2-compression-algorithm
+  https://github.com/ppisar/bzip3
+- Interleaved rANS: multiple entropy coders interleave without
+  extra metadata, enabling superscalar/SIMD decoding (Giesen,
+  arXiv:1402.3392). https://ar5iv.labs.arxiv.org/html/1402.3392
+- Autopoiesis / NCA / context-mixing ceiling: see
+  docs/AUTOPOIETIC_CODEC.md sources.
+
+### Decode profile first (v7, median phase timers)
+Docs 256 KB total 7.67 ms: symbol pass 2.65 ms (35%, rebuild
+0.38 ms inside), inverse MTF 3.04 ms (40%), LF walk 1.97 ms
+(26%). SciFact 1 MB: sym 9.42 / MTF 11.23 / LF 9.97 ms.
+Inverse MTF is the biggest cost, then symbol pass, then LF.
+MTF position distribution: pp<16 for 85-92% of literals.
+
+### Lever 1: LZP prefilter — ablation verdict: neutral on text
+LZP (4-byte context hash, table 2^16/2^17/2^18/2^20, min match
+12/16/24/32/40/64, 0xF2 escape/length stream) feeding BWT:
+- Docs 64 KB: v7 BWT 22812 B; best LZP (min40) 22799 B
+  (+0.1% ratio); min12-24 worse (23029/22924/22838 B).
+- Docs 256 KB: v7 75120 B; best LZP (min64) 75008 B (+0.1%);
+  min12 76487 B, min16 75755 B (worse).
+- With clustered CDFs: LZP32 neutral both corpora all sizes;
+  LZP16 worse. Hash size ratio-neutral, larger slower.
+- Decode LZP+BWT slower than BWT alone on text (extra pass).
+BWT already captures the redundancy LZP removes on text;
+bzip3's LZP pays on pathological long repetitions. Kept as
+screened path: unified tries LZP only when transformed stream
+< 90% of input, actual-size choice among {ctx-bwt, lzp+ctx-bwt,
+lz}; explicit lzp-bwt mode always available. Repetitive class:
+64 KB repeated docs lzp+ctx-bwt 4127 B vs ctx-bwt 5868 B vs
+lz 4674 B. SciFact/docs ratio never regresses by construction.
+
+### Lever 2: cheaper BWT decode + two-pass clustered CDFs
+Symbolization/model experiments (exact-bit accounting):
+- Snapshot CDF 512 near-optimal order-0; adaptive KT +0.4%;
+  order-1 prev-class ideal +1.5% but adaptation eats it.
+- Packed zero-run symbols, direct L bytes, MTF variants
+  (M1FF/move-half/transpose), RLE1 prefilter, reversed BWT,
+  freq-init MTF: all worse or neutral, dropped.
+- Byte-identity prev-byte contexts: accounting illusion
+  (decoder cannot know symbol type before decoding); decoder-
+  known variant collapses ratio. Dropped, documented.
+- Two-pass windowed CDF ideal: -1.7 to -2.5% bytes vs KT.
+  Realizable form: cluster 128-symbol window distributions
+  into K prototypes (integer cross-entropy-cost assignment,
+  12 iterations), store 6-bit code-length quanta tables +
+  3-bit selectors. Sweep: W128, K=1 (nsyms<16K) / 4 (<98K) /
+  8, streams 8 (16 measured slower + header), LF chains 8
+  (16/32 slower), iterations 12 (6 worse ratio, 20 no gain).
+- Adaptive correction on clustered tables: neutral, dropped.
+  Prev-symbol-class contexts: worse. Segment splits: worse.
+Decode engineering kept: stored tables (zero counts/rebuild in
+symbol pass), alias slot->symbol lookup, 8 interleaved rANS
+streams unrolled by round, branchless renorm (max 2 bytes),
+uint8 inverse MTF with SIMD shuffle front-16 (memmove above),
+fused occurrence counting, packed (lf,byte) LF entries,
+8 checkpoint chains with prefetch-ahead.
+Result: decode 41-45 MB/s at 64 KB-1 MB (v7 31-33), ratio
+-0.7 to -2.4% bytes vs v7 snapshot path across sizes/corpora.
+
+### Unified v8 verdict
+Full tables BENCHMARKS.md v0.10.0. Encode 2.3-3.3x lzma6
+(superiority floor passed everywhere, 3x class at 1 MB).
+SciFact ratio +2.8/+5.0/+7.8% (64 KB near, 256 KB/1 MB over
++3%; beats bz2-9 ratio at 1 MB). Docs ratio +0.3/+0.4%
+(parity-plus, +3% missed by ~2.6 points; bz2-9 still ahead
+docs). Decode 1.46-1.57x at 64 KB (over 1.25x), 1.12-1.22x
+at 256 KB, 1.01x at 1 MB (missed; lzma6 decode scales up
+with size, BWT per-symbol chains do not). Parity gate passes
+>=64 KB both corpora; superiority gate NOT passed broadly —
+ARCHIVAL stays lzma, version 0.10.0 not 1.0.0.
+Next bottlenecks named: docs ratio ceiling of BWT+MTF
+symbolization (bz2-class, ~+0.4% over lzma6 docs) and
+per-symbol serial decode at large sizes. Autopoietic
+analysis + inheritance prototype + honest 3x bounds:
+docs/AUTOPOIETIC_CODEC.md.

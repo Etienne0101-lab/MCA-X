@@ -6,21 +6,26 @@ model-independent cognitive substrate: the LLM does generative language
 reasoning; MCA-X supplies persistent, typed, structured, evidence-aware,
 cross-domain memory and reasoning orchestration.
 
-**Release v0.9.0 — neural-arith v7: BWT + SA candidates +
-cheaper decoder; lzma6 is the basement benchmark.** One shared
-SA-IS suffix array per segment feeds a BWT+MTF/RLE snapshot-CDF
-rANS path and an SA-candidate DP token-symbol rANS path, with a
-sampled longest-match screen skipping the LZ DP when BWT is
-predicted to win. Measured vs the lzma6 basement (median-5,
-exact-verified): encode soars 2.6-4.4x at >=64 KB both corpora;
-ratio soars on SciFact (+2.5% 64 KB, +4.0% 256 KB, +6.4% 1 MB,
-beating bz2-9 at 1 MB) and is parity-class on docs (+0.1%
-64 KB, -1.3% 256 KB); decode parity-class at 64 KB
-(1.03-1.08x) and 0.81-0.87x at larger sizes. Parity gate
-passes at 64 KB both corpora; superiority gate (ratio +3%,
-encode 1.5x, decode 1.25x) NOT passed broadly — ARCHIVAL stays
-lzma (docs/BENCHMARKS.md, docs/NEURAL_CODEC_RESEARCH.md
-v0.9.0). v1-v7 streams decodable, bit-exact Python reference.
+**Release v0.10.0 — neural-arith v8: clustered-CDF BWT + LZP
+prefilter + cheaper decode; autopoietic viability analysis.**
+Two-pass clustered CDF tables (segment produces its own model
+boundary: K=1/4/8 stored prototypes, 128-symbol windows, 3-bit
+selectors, decoder zero counting/rebuilding), screened
+LZP+BWT path (ratio-neutral on text by ablation, wins on
+strongly repetitive data), SA-candidate LZ path, actual-size
+path choice. Measured vs lzma6 basement (median-5,
+exact-verified): encode 2.3-3.3x; SciFact ratio +2.8/+5.0/
++7.8% (64 KB/256 KB/1 MB, beats bz2-9 at 1 MB); docs ratio
++0.3/+0.4%; decode 1.4-2.0x at 64 KB, 1.0-1.3x larger.
+Parity gate passes >=64 KB both corpora; superiority gate
+(ratio +3%, encode 1.5x, decode 1.25x) NOT passed broadly
+(docs ratio + large-size decode) — ARCHIVAL stays lzma,
+version honesty 0.10.0 not 1.0.0. Biomimetic autopoiesis
+viability, inheritance prototype, and honest 3x bounds
+(3x ratio impossible at segment scale, proven by measured
+entropy): docs/AUTOPOIETIC_CODEC.md. Tables:
+docs/BENCHMARKS.md v0.10.0. v1-v8 streams decodable,
+bit-exact Python reference.
 
 **Release v0.5.0 — build-out: every unfinished component finished.**
 Neural arithmetic coding implemented (experimental-archival, exact,

@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.10.0 — Neural-arith v8: clustered-CDF BWT + LZP + autopoietic analysis (2026-12-26)
+- Unified v8 (format 8, default neural): two-pass clustered
+  CDF tables (128-symbol windows, K=1/4/8 stored prototypes by
+  segment size, integer cross-entropy clustering, 6-bit
+  code-length quanta, 3-bit selectors; decoder zero
+  counting/rebuilding), screened LZP-prefilter+BWT path
+  (tried only when transformed <90% of input; ablation
+  ratio-neutral on docs/SciFact at all min-match/hash
+  parameters, wins strongly repetitive data), SA-candidate
+  LZ path retained, actual-size path choice. Cheaper decode:
+  alias symbol lookup, 8-stream unrolled rANS, branchless
+  renorm, SIMD inverse MTF, packed LF checkpoint chains.
+  bwt/lzp-bwt/lz ablation modes; unified-v7/bwt-v7/lz-v7 +
+  v1-v6 legacy decode; bit-exact Python reference;
+  ASAN/UBSAN clean incl. 200-flip corrupt sweep per mode.
+- Measured vs lzma6 basement (BENCHMARKS.md v0.10.0):
+  encode 2.3-3.1x at >=64 KB; SciFact ratio +2.8/+5.0/+7.8%
+  (beats bz2-9 at 1 MB); docs ratio +0.3/+0.6%; decode
+  1.4-2.0x at 64 KB, 1.20-1.26x at 256 KB, 1.02x at 1 MB.
+  Parity gate passes >=64 KB both corpora; superiority gate
+  passes SciFact 256 KB, NOT broadly (docs ratio +
+  large-size decode) — ARCHIVAL stays lzma, 0.10.0 not 1.0.0.
+- Autopoietic commission: docs/AUTOPOIETIC_CODEC.md —
+  mechanism-by-mechanism viability mapping from CaSPAC/v7/v8,
+  segment-to-segment model inheritance prototype (viable:
+  ratio-neutral ±0.11%, ~4x less clustering time; integration
+  next round), evolved table-quanta prototype dropped
+  (+0.06% gain), honest 3x analysis (encode near/over;
+  decode 3x needs symbolization redesign; ratio 3x at
+  segment scale impossible by measured entropy bounds —
+  real target best-known ratio at 3x-class encode).
+- Rejected with measurements: LZP on text, adaptive
+  correction on clustered tables, prev-symbol contexts,
+  segment splits, PAQ-lite bit model, MTF variants,
+  16-stream rANS / 16-32 LF chains (NEURAL_CODEC_RESEARCH.md
+  v0.10.0).
+
 ## 0.9.0 — Neural-arith v7: BWT + SA candidates + cheaper decoder (2026-12-26)
 - lzma preset 6 is now the basement benchmark (Stephen
   directive): parity gate (all >= lzma6) and superiority gate

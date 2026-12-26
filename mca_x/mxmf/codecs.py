@@ -345,55 +345,67 @@ class VectorQuant(Codec):
 
 
 class NeuralArith(Codec):
-    """Neural arithmetic coding v7 unified (v0.9.0) + legacy modes.
+    """Neural arithmetic coding v8 unified (v0.10.0) + legacy modes.
 
     lzma preset 6 is the basement benchmark (Stephen directive):
     superiority gate = ratio >= lzma6+3%, encode >= 1.5x lzma6,
     decode >= 1.25x lzma6. ARCHIVAL promotion requires the
     superiority gate broadly, not mere parity.
 
-    - unified (default, format v7): one shared SA-IS suffix array
-      per segment feeds a BWT+MTF/RLE snapshot-CDF rANS path and
-      an SA-candidate DP token-symbol rANS path; a sampled
-      longest-match screen (mean <= 24) skips the LZ DP when BWT
-      is predicted to win, otherwise the smaller actual payload
-      is kept. Measured v0.9.0: encode soars past lzma6
-      (~3x), ratio soars on SciFact, docs ratio parity-class,
-      decode parity-class at 64 KB and below lzma6 at larger
-      sizes (BENCHMARKS.md) -- superiority gate not passed
-      broadly, so ARCHIVAL stays lzma, explicit-request only.
-    - bwt / lz: v7 single-path ablation modes.
+    - unified (default, format v8): one shared SA-IS suffix array
+      per segment feeds a BWT+MTF/RLE two-pass clustered-CDF rANS
+      path (K=1/4/8 stored prototype tables, 128-symbol windows,
+      3-bit selectors; decoder does zero counting/rebuilding), an
+      LZP-prefilter+BWT path tried only when the transformed
+      stream is <90% of input (ablation: ratio-neutral on text,
+      pays on strongly repetitive data), and an SA-candidate DP
+      token-symbol rANS path screened by sampled longest-match
+      mean > 24; smaller actual payload kept. Measured v0.10.0:
+      encode 2.3-3.3x lzma6, SciFact ratio +2.8/+5.0/+7.8%,
+      docs ratio +0.3/+0.6%, decode 1.5x class at 64 KB and
+      1.0-1.2x at 256 KB/1 MB (BENCHMARKS.md) -- superiority
+      gate not passed broadly (docs ratio + large-size decode),
+      so ARCHIVAL stays lzma, explicit-request only.
+    - bwt / lzp-bwt / lz: v8 single-path ablation modes.
+    - unified-v7 / bwt-v7 / lz-v7: v7 snapshot-CDF modes.
     - unified-v6 (format v6), optimal (v3), balanced/fast (v4),
       decode-fast/accel (v5): legacy Pareto modes retained.
     Native C accelerator with bit-exact pure-Python reference;
     v1-v7 streams decodable. Exact lossless (SHA-256)."""
-    name = "neural-arith"; version = "7"
+    name = "neural-arith"; version = "8"
     data_types = ("text", "bytes")
-    encode_complexity = ("O(n) SA-IS + BWT; unified encode ~3x "
-                         "lzma preset 6 speed (measured v0.9.0)")
-    decode_complexity = ("O(n); symbol rANS + checkpoint-parallel "
-                         "inverse BWT, parity-class vs lzma6 at "
-                         "64 KB, below at larger sizes (measured)")
+    encode_complexity = ("O(n) SA-IS + BWT + clustering; unified "
+                         "encode 2.3-3.3x lzma preset 6 speed "
+                         "(measured v0.10.0)")
+    decode_complexity = ("O(n); stored-table symbol rANS + SIMD "
+                         "inverse MTF + checkpoint-parallel inverse "
+                         "BWT, 1.0-1.6x lzma6 decode (measured)")
     reconstruction = "decoder + pinned integer model/grammar/block size"
     limitations = ("superiority gate vs lzma6 basement (ratio+3%, "
                    "encode 1.5x, decode 1.25x) not passed broadly: "
-                   "docs ratio and large-size decode miss "
+                   "docs ratio (+0.3/+0.6% vs +3% needed) and "
+                   "256 KB/1 MB decode (1.0-1.2x vs 1.25x) miss "
                    "(measured gaps in BENCHMARKS.md); 8 KB inputs "
                    "pay segment overhead; input cap 16 MiB/object; "
                    "pure-Python fallback identical bytes but slow")
     compatibility = "experimental-archival"
-    MODES = ("unified", "bwt", "lz", "unified-v6", "optimal",
+    MODES = ("unified", "bwt", "lzp-bwt", "lz", "unified-v7",
+             "bwt-v7", "lz-v7", "unified-v6", "optimal",
              "balanced", "fast", "decode-fast", "accel")
     def encode(self, data, params=None):
         from . import (neural_arith3, neural_arith4, neural_arith6,
-                       neural_arith7)
+                       neural_arith7, neural_arith8)
         p = params or {}
         mode = p.get("mode", "unified")
         kw = {"parallel": bool(p.get("parallel")),
               "workers": int(p.get("workers", 4)),
               "force_reference": bool(p.get("force_reference"))}
-        if mode in ("unified", "bwt", "lz"):
-            return neural_arith7.encode_v7(data, mode=mode, **kw)
+        if mode in ("unified", "bwt", "lzp-bwt", "lz"):
+            return neural_arith8.encode_v8(data, mode=mode, **kw)
+        if mode in ("unified-v7", "bwt-v7", "lz-v7"):
+            encoded, params = neural_arith7.encode_v7(
+                data, mode=mode[:-3], **kw)
+            return encoded, {**params, "mode": mode}
         if mode == "unified-v6":
             encoded, params = neural_arith6.encode_v6(
                 data, mode="unified", **kw)
@@ -408,8 +420,11 @@ class NeuralArith(Codec):
             f"neural-arith mode must be one of {self.MODES}")
     def decode(self, data, params=None):
         from . import (neural_arith, neural_arith2, neural_arith3,
-                       neural_arith4, neural_arith6, neural_arith7)
+                       neural_arith4, neural_arith6, neural_arith7,
+                       neural_arith8)
         if len(data) > 4 and data[:4] == b"MXNA":
+            if data[4] == 8:
+                return neural_arith8.decode_v8(data, params)
             if data[4] == 7:
                 return neural_arith7.decode_v7(data, params)
             if data[4] == 6:
@@ -438,6 +453,8 @@ def neural_archival_gate(rows: list[dict]) -> dict:
     by = {r["codec"]: r for r in rows}
     lz = by.get("lzma6")
     mode_rows = {name: by[name] for name in (
+        "neural-arith-v8-unified", "neural-arith-v8-bwt",
+        "neural-arith-v8-lzp-bwt", "neural-arith-v8-lz",
         "neural-arith-v7-unified", "neural-arith-v7-bwt",
         "neural-arith-v7-lz", "neural-arith-v6-unified",
         "neural-arith-v3-optimal", "neural-arith-v4-balanced",
@@ -474,7 +491,7 @@ def neural_archival_gate(rows: list[dict]) -> dict:
             "ratio_pass": ratio_pass, "encode_pass": encode_pass,
             "decode_pass": decode_pass, "triple_pass": parity,
             "parity_pass": parity, "superiority_pass": superiority}
-    best = mode_rows.get("neural-arith-v7-unified") or next(
+    best = mode_rows.get("neural-arith-v8-unified") or mode_rows.get("neural-arith-v7-unified") or next(
         iter(mode_rows.values()))
     return {"eligible": superiority_eligible,
             "parity_eligible": parity_eligible,
