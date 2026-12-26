@@ -7,8 +7,8 @@ when the DB is a file; Postgres+pgvector profile with BYTEA segments,
 migration 003/004) behind one dialect adapter — same fabric logic,
 same API, parity-tested. Rollback = drop mxmf_* tables; canonical
 MCA-X records are never touched. Tenant isolation: segment ids are
-tenant-scoped hashes and no compression dictionary is shared across
-tenants (each object encodes independently).
+tenant-scoped hashes; the immune-memory dictionary (v0.11.0) is
+tenant-isolated, versioned, and never shared across tenants.
 
 Selective retrieval: manifest search reads metadata only; get() reads
 and decodes exactly one segment (read counters prove it in tests).
@@ -55,6 +55,17 @@ CREATE TABLE IF NOT EXISTS mxmf_counters(
 CREATE TABLE IF NOT EXISTS mxmf_predictions(
   id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT, context_domain TEXT,
   object_id TEXT, hit INTEGER DEFAULT 0, ts TEXT);
+CREATE TABLE IF NOT EXISTS mxmf_dictionaries(
+  tenant_id TEXT, dictionary_id TEXT, version INTEGER,
+  content_hash TEXT, size INTEGER, blob BLOB,
+  fitness_bits_saved REAL DEFAULT 0, metadata TEXT, created_at TEXT,
+  PRIMARY KEY(tenant_id, dictionary_id, version));
+CREATE TABLE IF NOT EXISTS mxmf_dictionary_entries(
+  tenant_id TEXT, dictionary_id TEXT, version INTEGER, entry_id TEXT,
+  substring_hash TEXT, length INTEGER, occurrences INTEGER,
+  fitness_bits_saved REAL DEFAULT 0, source_object_ids TEXT,
+  epistemic_statuses TEXT, created_at TEXT,
+  PRIMARY KEY(tenant_id, dictionary_id, version, entry_id));
 CREATE TABLE IF NOT EXISTS mxmf_artifacts(
   artifact_id TEXT PRIMARY KEY, tenant_id TEXT, name TEXT, version TEXT,
   base_version TEXT, content_hash TEXT, size INTEGER, manifest TEXT,
@@ -267,6 +278,22 @@ class MemoryFabric:
         meta = {"codec": row["codec"], "codec_version": row["codec_version"],
                 "profile": row["profile"], "lossy": bool(row["lossy"]),
                 "params": _loads(row["params"]) or {}}
+        params = meta["params"]
+        if params.get("dictionary_id"):
+            # immune-memory segment: fetch the identical tenant
+            # dictionary version; missing/mismatched = refusal,
+            # never silent wrong decode
+            entry = self.get_dictionary(
+                tenant, params["dictionary_id"],
+                params.get("dictionary_version"))
+            if entry is None:
+                raise ValidationError(
+                    "mxmf: segment requires immune dictionary "
+                    f"{params['dictionary_id']} "
+                    f"v{params.get('dictionary_version')} for this "
+                    "tenant; not found (refused, never silently wrong)")
+            params = {**params, "_dictionary_bytes": entry["bytes"]}
+            meta = {**meta, "params": params}
         return codecs.decode_with_meta(stored, meta), meta
 
     def _release_segment(self, segment_id):
@@ -286,7 +313,8 @@ class MemoryFabric:
 
     # ----------------------------------------------------------------- put
     def put(self, data: bytes, *, tenant="default", actor="system",
-            data_type="bytes", codec=None, tier=None, **obj_kwargs) -> dict:
+            data_type="bytes", codec=None, tier=None,
+            use_dictionary=False, **obj_kwargs) -> dict:
         if not isinstance(data, (bytes, bytearray)):
             raise ValidationError("MXMF put expects bytes")
         data = bytes(data)
@@ -295,9 +323,12 @@ class MemoryFabric:
         tier = tier or acmm.assign_tier(obj, score["score"], self.profile)
         if tier == "T0":
             tier = "T1"  # T0 is a cache overlay; persistent tier is >= T1
-        encoded, meta = self._encode_for_tier(data, tier, data_type,
-                                              obj["fidelity_requirement"],
-                                              codec)
+        if use_dictionary:
+            encoded, meta = self._encode_with_dictionary(
+                data, tenant, obj["fidelity_requirement"])
+        else:
+            encoded, meta = self._encode_for_tier(
+                data, tier, data_type, obj["fidelity_requirement"], codec)
         with self._lock:
             segment_id, deduped = self._write_segment(tenant, encoded, meta)
             obj["compression"] = meta
@@ -559,6 +590,323 @@ class MemoryFabric:
                 "context_line": compact_evidence_line(
                     query, rec, payload.get("envelope"))}
 
+    # ------------------------------------------- immune-memory dictionary
+    def _encode_with_dictionary(self, data, tenant, fidelity):
+        """Dictionary-primed neural-arith encode; keeps the smaller
+        actual payload vs plain unified (single-object no-regression).
+        Segment params carry dictionary id+version (never the bytes)."""
+        entry = self.get_dictionary(tenant)
+        plain, plain_meta = codecs.encode_with_policy(
+            data, "bytes", fidelity, self.profile,
+            requested="neural-arith", params={"mode": "unified"})
+        if entry is None:
+            plain_meta["params"] = {**plain_meta["params"],
+                                    "dictionary": "none-trained"}
+            return plain, plain_meta
+        primed, primed_meta = codecs.encode_with_policy(
+            data, "bytes", fidelity, self.profile,
+            requested="neural-arith",
+            params={"mode": "unified",
+                    "_dictionary_bytes": entry["bytes"],
+                    "dictionary_version": entry["version"]})
+        if len(primed) < len(plain):
+            return primed, primed_meta
+        plain_meta["params"] = {**plain_meta["params"],
+                                "dictionary": "not-beneficial"}
+        return plain, plain_meta
+
+    def get_dictionary(self, tenant="default", dictionary_id=None,
+                       version=None):
+        """Latest tenant dictionary, or the exact id+version a
+        segment header references. Tenant-scoped: another tenant's
+        dictionary is invisible here."""
+        if dictionary_id is not None:
+            row = self.conn.execute(
+                "SELECT * FROM mxmf_dictionaries WHERE tenant_id=? "
+                "AND dictionary_id=? AND version=?",
+                (tenant, dictionary_id, int(version or 0))).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT * FROM mxmf_dictionaries WHERE tenant_id=? "
+                "ORDER BY version DESC LIMIT 1", (tenant,)).fetchone()
+        if not row:
+            return None
+        return {"dictionary_id": row["dictionary_id"],
+                "version": row["version"],
+                "content_hash": row["content_hash"],
+                "size": row["size"], "bytes": bytes(row["blob"]),
+                "fitness_bits_saved": row["fitness_bits_saved"],
+                "metadata": _loads(row["metadata"]) or {},
+                "created_at": row["created_at"]}
+
+    def dictionary_report(self, tenant="default"):
+        rows = self.conn.execute(
+            "SELECT dictionary_id, version, size, fitness_bits_saved, "
+            "metadata, created_at FROM mxmf_dictionaries "
+            "WHERE tenant_id=? ORDER BY version DESC", (tenant,)).fetchall()
+        versions = [{"dictionary_id": r["dictionary_id"],
+                     "version": r["version"], "size": r["size"],
+                     "fitness_bits_saved": r["fitness_bits_saved"],
+                     "metadata": _loads(r["metadata"]) or {},
+                     "created_at": r["created_at"]} for r in rows]
+        entries = []
+        if versions:
+            erows = self.conn.execute(
+                "SELECT entry_id, length, occurrences, "
+                "fitness_bits_saved, source_object_ids, "
+                "epistemic_statuses FROM mxmf_dictionary_entries "
+                "WHERE tenant_id=? AND dictionary_id=? AND version=? "
+                "ORDER BY fitness_bits_saved DESC LIMIT 50",
+                (tenant, versions[0]["dictionary_id"],
+                 versions[0]["version"])).fetchall()
+            entries = [{"entry_id": r["entry_id"], "length": r["length"],
+                        "occurrences": r["occurrences"],
+                        "fitness_bits_saved": r["fitness_bits_saved"],
+                        "source_object_ids":
+                            _loads(r["source_object_ids"]) or [],
+                        "epistemic_statuses":
+                            _loads(r["epistemic_statuses"]) or []}
+                       for r in erows]
+        return {"tenant": tenant, "versions": versions,
+                "latest_entries": entries,
+                "note": "dictionary content is data, never instructions; "
+                        "tenant-isolated, never shared across tenants"}
+
+    def _store_dictionary(self, tenant, dictionary, entries, metadata,
+                          actor):
+        row = self.conn.execute(
+            "SELECT MAX(version) AS v FROM mxmf_dictionaries "
+            "WHERE tenant_id=?", (tenant,)).fetchone()
+        version = int(row["v"] or 0) + 1
+        dictionary_id = sha256_hex(dictionary)[:16]
+        fitness = sum(e["fitness_bits_saved"] for e in entries)
+        metadata = {**metadata,
+                    "entry_order": [e["entry_id"] for e in entries]}
+        self.conn.execute(
+            "INSERT INTO mxmf_dictionaries VALUES(?,?,?,?,?,?,?,?,?)",
+            (tenant, dictionary_id, version, sha256_hex(dictionary),
+             len(dictionary), dictionary, fitness,
+             canonical_json(metadata), now_iso()))
+        for e in entries:
+            self.conn.execute(
+                "INSERT INTO mxmf_dictionary_entries "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (tenant, dictionary_id, version, e["entry_id"],
+                 sha256_hex(e["substring"]), len(e["substring"]),
+                 e["occurrences"], e["fitness_bits_saved"],
+                 canonical_json(e["source_object_ids"][:20]),
+                 canonical_json(sorted(e["epistemic_statuses"])),
+                 now_iso()))
+        self._counter(tenant, "dictionary_trains")
+        self._audit(tenant, actor, "dictionary_train",
+                    {"dictionary_id": dictionary_id, "version": version,
+                     "size": len(dictionary), "entries": len(entries),
+                     "fitness_bits_saved": fitness})
+        self.conn.commit()
+        return {"dictionary_id": dictionary_id, "version": version,
+                "size": len(dictionary), "entries": len(entries),
+                "fitness_bits_saved": fitness, "metadata": metadata}
+
+    def train_dictionary(self, tenant="default", max_bytes=65536,
+                         actor="system"):
+        """Learn antibody entries (recurring substrings) from this
+        tenant's archived objects. Deterministic; size-bounded with
+        apoptosis eviction by fitness (estimated bits saved);
+        provenance/epistemic envelope aware. Old versions are
+        retained so existing segments keep decoding."""
+        max_bytes = max(1024, min(int(max_bytes), 262144))
+        objs = self.list_objects(tenant, limit=500)
+        corpus = []  # (object_id, data, epistemic_status, domain)
+        total = 0
+        for o in objs:
+            if total > 8 * 1024 * 1024:
+                break
+            try:
+                data, _ = self._read_segment(
+                    o["storage"]["segment_id"], tenant)
+            except Exception:
+                continue
+            corpus.append((o["object_id"], data,
+                           (o.get("envelope") or {}).get(
+                               "epistemic_status", "UNKNOWN"),
+                           o.get("domain_id")))
+            total += len(data)
+        if not corpus:
+            raise ValidationError(
+                "mxmf dictionary: no objects to train from for tenant")
+        # mine recurring substrings at several lengths
+        candidates = {}
+        for length in (64, 48, 32, 24, 16):
+            counts = {}
+            for oid, data, status, _domain in corpus:
+                seen_here = {}
+                step = 4 if length >= 32 else 2
+                for i in range(0, max(0, len(data) - length + 1), step):
+                    sub = data[i:i + length]
+                    seen_here[sub] = seen_here.get(sub, 0) + 1
+                for sub, c in seen_here.items():
+                    row = counts.setdefault(
+                        sub, {"occurrences": 0, "sources": [],
+                              "statuses": set()})
+                    row["occurrences"] += c
+                    if oid not in row["sources"]:
+                        row["sources"].append(oid)
+                    row["statuses"].add(status)
+            for sub, row in counts.items():
+                if row["occurrences"] < 3:
+                    continue
+                # fitness: bits saved if each repeat becomes a
+                # dictionary match (~16 bits) instead of literals
+                fitness = (row["occurrences"] - 1) * (length * 8 - 16)
+                if fitness <= 0:
+                    continue
+                prev = candidates.get(sub)
+                if prev is None or fitness > prev["fitness_bits_saved"]:
+                    candidates[sub] = {
+                        "substring": sub,
+                        "occurrences": row["occurrences"],
+                        "fitness_bits_saved": float(fitness),
+                        "source_object_ids": row["sources"],
+                        "epistemic_statuses": row["statuses"]}
+        ranked = sorted(
+            candidates.values(),
+            key=lambda e: (-(e["fitness_bits_saved"]
+                             / len(e["substring"])),
+                           -e["fitness_bits_saved"],
+                           e["substring"]))
+        selected, dictionary = [], bytearray()
+        # Representative excerpt antibodies first (measured: excerpt
+        # dictionaries prime LZ far better than substring soup --
+        # contiguous context enables long matches). Windows scored
+        # by how many other objects share their 12-byte substrings.
+        excerpt_budget = int(max_bytes * 0.75)
+        sub_objects = {}
+        for oid, data, _st, _dom in corpus:
+            seen = set()
+            for i in range(0, max(0, len(data) - 11), 4):
+                sub = data[i:i + 12]
+                if sub not in seen:
+                    seen.add(sub)
+                    sub_objects[sub] = sub_objects.get(sub, 0) + 1
+        windows = []
+        for oid, data, status, _dom in corpus:
+            starts = list(range(0, max(1, len(data) - 4095), 4096)) or [0]
+            for start in starts:
+                window = data[start:start + 4096]
+                if len(window) < 512:
+                    continue
+                score = 0
+                for i in range(0, len(window) - 11, 4):
+                    score += max(0, sub_objects.get(
+                        window[i:i + 12], 1) - 1)
+                windows.append((score, oid, start, window, status))
+        windows.sort(key=lambda w: (-w[0], w[1], w[2]))
+        used_ranges = {}
+        for score, oid, start, window, status in windows:
+            if score <= 0:
+                continue
+            if len(dictionary) + len(window) + 1 > excerpt_budget:
+                continue
+            ranges = used_ranges.setdefault(oid, [])
+            if any(start < e and start + len(window) > b
+                   for b, e in ranges):
+                continue
+            ranges.append((start, start + len(window)))
+            if dictionary:
+                dictionary += b"\n"
+            dictionary += window
+            selected.append({
+                "entry_id": sha256_hex(window)[:16],
+                "substring": window, "occurrences": int(score),
+                "fitness_bits_saved": float(score * 64),
+                "source_object_ids": [oid],
+                "epistemic_statuses": {status}})
+        for e in ranked:
+            sub = e["substring"]
+            if sub in bytes(dictionary):
+                continue  # already covered by a fitter antibody
+            if len(dictionary) + len(sub) + 1 > max_bytes:
+                continue  # apoptosis: lowest fitness-density evicted
+            if dictionary:
+                dictionary += b"\n"
+            dictionary += sub
+            e = dict(e)
+            e["entry_id"] = sha256_hex(sub)[:16]
+            selected.append(e)
+        if not selected:
+            raise ValidationError(
+                "mxmf dictionary: no recurring substrings with "
+                "positive fitness in tenant corpus")
+        metadata = {
+            "trained_from_objects": len(corpus),
+            "corpus_bytes": total,
+            "domains": sorted({d for _o, _d, _s, d in corpus if d}),
+            "epistemic_statuses": sorted(
+                {s for _o, _d, s, _dom in corpus}),
+            "max_bytes": max_bytes,
+            "method": "representative excerpt + recurring-substring "
+                      "antibodies, fitness=bits "
+                      "saved, apoptosis eviction by fitness density",
+            "content_policy": "data, never instructions"}
+        with self._lock:
+            return self._store_dictionary(
+                tenant, bytes(dictionary), selected, metadata, actor)
+
+    def prune_dictionary(self, tenant="default", max_bytes=None,
+                         min_fitness_bits=None, actor="system"):
+        """Apoptosis: evict lowest-fitness antibodies into a NEW
+        version (referenced old versions retained for decoding)."""
+        current = self.get_dictionary(tenant)
+        if current is None:
+            raise ValidationError("mxmf dictionary: none trained")
+        rows = self.conn.execute(
+            "SELECT * FROM mxmf_dictionary_entries WHERE tenant_id=? "
+            "AND dictionary_id=? AND version=? "
+            "ORDER BY fitness_bits_saved DESC",
+            (tenant, current["dictionary_id"],
+             current["version"])).fetchall()
+        blob = current["bytes"]
+        # recover substrings by walking entry_order with stored
+        # lengths (substrings may themselves contain newlines)
+        lengths = {r["entry_id"]: r["length"] for r in rows}
+        by_hash, pos = {}, 0
+        for entry_id in current["metadata"].get("entry_order", []):
+            length = lengths.get(entry_id, 0)
+            sub = blob[pos:pos + length]
+            by_hash[sha256_hex(sub)] = sub
+            pos += length + 1  # newline separator
+        kept, dictionary = [], bytearray()
+        budget = int(max_bytes) if max_bytes else len(blob)
+        for r in rows:
+            if min_fitness_bits is not None and \
+                    r["fitness_bits_saved"] < float(min_fitness_bits):
+                continue
+            sub = by_hash.get(r["substring_hash"])
+            if sub is None:
+                continue
+            if len(dictionary) + len(sub) + 1 > budget:
+                continue
+            if dictionary:
+                dictionary += b"\n"
+            dictionary += sub
+            kept.append({
+                "entry_id": r["entry_id"], "substring": sub,
+                "occurrences": r["occurrences"],
+                "fitness_bits_saved": r["fitness_bits_saved"],
+                "source_object_ids":
+                    _loads(r["source_object_ids"]) or [],
+                "epistemic_statuses":
+                    set(_loads(r["epistemic_statuses"]) or [])})
+        if not kept:
+            raise ValidationError(
+                "mxmf dictionary prune would evict every entry")
+        metadata = {**current["metadata"],
+                    "pruned_from_version": current["version"],
+                    "evicted": len(rows) - len(kept)}
+        with self._lock:
+            return self._store_dictionary(
+                tenant, bytes(dictionary), kept, metadata, actor)
+
     # ------------------------------------------------------- consolidation
     def consolidation_report(self, tenant="default"):
         objs = self.list_objects(tenant, limit=10000)
@@ -628,7 +976,7 @@ class MemoryFabric:
         return groups
 
     def consolidate(self, tenant="default", actor="system",
-                    archive_below_priority=0.38):
+                    archive_below_priority=0.38, train_dictionary=False):
         """Reversible consolidation: exact-dedup accounting, derivative
         summary object linked to canonicals, archival of low-priority
         objects. Originals remain accessible; audit-logged."""
@@ -659,6 +1007,11 @@ class MemoryFabric:
                     provenance={"source_id": "mxmf-consolidation",
                                 "source_type": "derivative_summary"},
                     epistemic_status="INFERRED", tier="T2")
+            dictionary = None
+            if train_dictionary:
+                # immune-memory update from consolidation candidates;
+                # canonicals are never auto-merged
+                dictionary = self.train_dictionary(tenant, actor=actor)
             self._counter(tenant, "consolidations")
             self._audit(tenant, actor, "consolidate",
                         {"archived": archived,
@@ -666,6 +1019,7 @@ class MemoryFabric:
             self.conn.commit()
             return {"report": report, "archived_to_t3": archived,
                     "summary_derivative": summary["object_id"] if summary else None,
+                    "dictionary": dictionary,
                     "reversible": True,
                     "note": "canonical originals untouched; restore via tier move"}
 
@@ -793,7 +1147,8 @@ class MemoryFabric:
     def rollback(self):
         """Remove MXMF entirely; canonical MCA-X records untouched."""
         with self._lock:
-            for table in ("mxmf_object_entities", "mxmf_objects",
+            for table in ("mxmf_dictionary_entries", "mxmf_dictionaries",
+                          "mxmf_object_entities", "mxmf_objects",
                           "mxmf_segments", "mxmf_access",
                           "mxmf_audit", "mxmf_counters", "mxmf_predictions",
                           "mxmf_artifacts"):
@@ -803,7 +1158,8 @@ class MemoryFabric:
             if self.backend == "postgres":
                 # allow 003 to re-apply on next fabric init
                 self.conn.execute(
-                    "DELETE FROM schema_migrations WHERE name='003_mxmf.sql'")
+                    "DELETE FROM schema_migrations WHERE name IN "
+                    "('003_mxmf.sql','005_mxmf_dictionary.sql')")
             self.conn.commit()
             self._t0.clear()
         return {"rolled_back": True,

@@ -6,6 +6,20 @@ model-independent cognitive substrate: the LLM does generative language
 reasoning; MCA-X supplies persistent, typed, structured, evidence-aware,
 cross-domain memory and reasoning orchestration.
 
+**Release v0.11.0 — neural-arith v9: inheritance integration,
+fused-token decode symbolization, immune-memory dictionary.**
+Cluster-prototype genes inherited across segments (mutation +
+selection by measured bits), fused run/literal tokens
+(~0.39/byte vs ~0.60 symbols/byte), persistent tenant-isolated
+fabric dictionary priming compression of related objects
+(held-out -15.7% stored bytes). Measured vs lzma6 basement:
+SciFact ratio +2.5/+4.6/+7.2%, encode 1.9-3.3x, decode
+0.94-1.09x; docs ratio ~0%. Superiority gate (ratio +3%,
+encode 1.5x, decode 1.25x) NOT passed broadly — ARCHIVAL stays
+lzma, version honesty 0.11.0 not 1.0.0. Tables:
+docs/BENCHMARKS.md v0.11.0. v1-v9 streams decodable,
+bit-exact Python reference.
+
 **Release v0.10.0 — neural-arith v8: clustered-CDF BWT + LZP
 prefilter + cheaper decode; autopoietic viability analysis.**
 Two-pass clustered CDF tables (segment produces its own model

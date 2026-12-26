@@ -194,3 +194,18 @@ below BWT path), MTF variants M1FF/move-half/transpose (worse),
   redesign, not tuning. 3x ratio at segment scale: impossible,
   proven by measured entropy; real target is best-known ratio at
   3x-class encode with decode redesign.
+
+## v0.11.0 integration verdict (2026-12-26)
+
+All three named levers integrated into unified v9:
+inheritance (genes across segments, mutation, selection by
+measured bits — encode +2-7% inheritance-only at +0.05%
+bytes, selection recovers ratio), decode symbolization
+redesign (fused run/literal tokens 0.39/byte; decode v8-class
+42-44 MB/s, 1.25x-lzma6/55 MB/s target missed — serial
+inverse-MTF expansion + LF walk bind, not symbol count), and
+immune-memory dictionary at fabric level (tenant-isolated,
+versioned, apoptosis prune; held-out -15.7% stored bytes).
+Superiority gate passes nowhere; ARCHIVAL stays lzma;
+0.11.0 not 1.0.0. Next bottleneck: parallel inverse-MTF /
+LF-walk redesign or BWT-free symbolization.

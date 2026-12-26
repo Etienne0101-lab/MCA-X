@@ -65,7 +65,7 @@ class NeuralArithV45Tests(unittest.TestCase):
     def test_legacy_decode_via_registry(self):
         data = b"legacy neural stream, exact lossless. " * 30
         codec = codecs.REGISTRY["neural-arith"]
-        self.assertEqual(codec.version, "8")
+        self.assertEqual(codec.version, "9")
         for encoded, _ in (neural_arith.encode(data),
                            neural_arith2.encode_v2(data),
                            neural_arith3.encode_v3(data),
@@ -73,6 +73,8 @@ class NeuralArithV45Tests(unittest.TestCase):
                            neural_arith4.encode_v5(data)):
             self.assertEqual(codec.decode(encoded), data)
         for mode in codec.MODES:
+            if mode == "dict":
+                continue  # requires immune dictionary (v9 tests)
             encoded, params = codec.encode(data, {"mode": mode})
             self.assertEqual(params["mode"], mode)
             self.assertEqual(codec.decode(encoded, params), data)

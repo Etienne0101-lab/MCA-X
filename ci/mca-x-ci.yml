@@ -1,7 +1,8 @@
 # GitHub Actions CI. NOTE: copy this file to .github/workflows/mca-x-ci.yml
 # in the repo (the connector used to push cannot write .github/workflows/).
-# Stephen: re-paste this updated file ONCE for v0.10.0 (test + docker +
-# postgres/MXMF + android-build jobs; native v8 unified tests included;
+# Stephen: re-paste this updated file ONCE for v0.11.0 (test + docker +
+# postgres/MXMF + android-build jobs; native v9 unified + immune-
+# dictionary tests, migrations 001-005 included;
 # GPU compose rendering validated,
 # GPU execution itself needs your GPU host).
 name: MCA-X CI
@@ -123,7 +124,7 @@ jobs:
           python-version: "3.12"
       - name: Install postgres extra
         run: pip install -e '.[postgres]'
-      - name: Apply migrations 001-004
+      - name: Apply migrations 001-005
         run: python -m mca_x migrate
       - name: Postgres integration tests (pgvector + MXMF fabric parity)
         run: python -m unittest tests.test_postgres_integration -v
@@ -163,9 +164,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build native neural-arith v2-v8 accelerator (portable baseline)
+      - name: Build native neural-arith v2-v9 accelerator (portable baseline)
         run: python scripts/build_native.py
       - name: Native/reference byte-identity + parity tests
-        run: python -m unittest tests.test_neural_arith_v2 tests.test_neural_arith_v3 tests.test_neural_arith_v45 tests.test_neural_arith_v6 tests.test_neural_arith_v7 tests.test_neural_arith_v8 -v
+        run: python -m unittest tests.test_neural_arith_v2 tests.test_neural_arith_v3 tests.test_neural_arith_v45 tests.test_neural_arith_v6 tests.test_neural_arith_v7 tests.test_neural_arith_v8 tests.test_neural_arith_v9 -v
       - name: Codec benchmark vs lzma (parity report)
         run: python -m mca_x.mxmf.benchmark --codec-parity

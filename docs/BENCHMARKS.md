@@ -778,3 +778,80 @@ text at all parameters, kept screened for repetitive data
 (64 KB repeated docs: lzp+ctx-bwt 3974 B payload vs ctx-bwt
 5687 B). Autopoietic viability + honest 3x bounds:
 docs/AUTOPOIETIC_CODEC.md.
+
+## v0.11.0 neural-arith v9 vs lzma6 basement (2026-12-26, dev VM)
+
+Unified v9: fused-token (zero-run class x MTF literal class,
+alphabet 308, extra-bits side stream) clustered-CDF BWT —
+~0.39 tokens/byte vs v8 ~0.60 symbols/byte — factorized
+run/literal prototype tables (K=4/8/12, windows 128/64),
+inheritance of cluster-prototype genes across segments with
+mutation (boosted K) and selection by measured bits vs cold,
+screened LZP/LZ paths, dictionary-primed LZ path (immune
+dictionary, below). Median-of-5 with warmup, exact-verified,
+single-thread, native mxna-7.0. Docs corpus 1,098,406 bytes
+(repo grew; 1 MB row now runs and hits the screened LZ DP on
+highly repetitive concatenated code — encode collapses for
+both v8/v9 unified there, bwt mode unaffected). SciFact
+7,783,563 bytes. zstd via CLI (process timing caveat).
+
+| Corpus/size | Codec | Ratio | Enc MB/s | Dec MB/s |
+|---|---|---:|---:|---:|
+| docs 8 KB | neural-arith-v9-unified | 2.005 | 3.89 | 44.25 |
+| docs 8 KB | neural-arith-v8-unified | 2.041 | 6.40 | 55.26 |
+| docs 8 KB | lzma6 | 2.090 | 2.50 | 42.43 |
+| docs 64 KB | neural-arith-v9-unified | 2.838 | 5.74 | 35.07 |
+| docs 64 KB | neural-arith-v9-bwt | 2.838 | 7.79 | 37.71 |
+| docs 64 KB | neural-arith-v8-unified | 2.851 | 5.98 | 40.72 |
+| docs 64 KB | lzma6 | 2.843 | 2.45 | 32.53 |
+| docs 64 KB | bz2-9 | 2.902 | 8.96 | 17.45 |
+| docs 256 KB | neural-arith-v9-unified | 3.440 | 5.79 | 36.97 |
+| docs 256 KB | neural-arith-v9-bwt | 3.440 | 7.74 | 42.64 |
+| docs 256 KB | neural-arith-v8-unified | 3.462 | 5.72 | 44.23 |
+| docs 256 KB | lzma6 | 3.443 | 2.18 | 41.03 |
+| docs 256 KB | bz2-9 | 3.470 | 9.33 | 19.87 |
+| docs 1 MB | neural-arith-v9-unified | 5.046 | 0.86 | 48.22 |
+| docs 1 MB | neural-arith-v9-bwt | 5.025 | 8.10 | 49.46 |
+| docs 1 MB | lzma6 | 5.121 | 2.07 | 61.36 |
+| SciFact 8 KB | neural-arith-v9-unified | 2.350 | 5.37 | 42.52 |
+| SciFact 8 KB | lzma6 | 2.453 | 2.37 | 26.72 |
+| SciFact 64 KB | neural-arith-v9-unified | 3.043 | 4.73 | 31.78 |
+| SciFact 64 KB | neural-arith-v8-unified | 3.054 | 6.03 | 44.29 |
+| SciFact 64 KB | lzma6 | 2.970 | 2.49 | 29.83 |
+| SciFact 256 KB | neural-arith-v9-unified | 3.447 | 5.55 | 43.38 |
+| SciFact 256 KB | neural-arith-v8-unified | 3.461 | 5.57 | 44.92 |
+| SciFact 256 KB | lzma6 | 3.295 | 2.03 | 39.85 |
+| SciFact 256 KB | bz2-9 | 3.482 | 9.04 | 18.74 |
+| SciFact 1 MB | neural-arith-v9-unified | 3.951 | 5.01 | 43.87 |
+| SciFact 1 MB | neural-arith-v8-unified | 3.976 | 4.68 | 44.52 |
+| SciFact 1 MB | lzma6 | 3.687 | 1.50 | 46.89 |
+| SciFact 1 MB | bz2-9 | 3.837 | 7.82 | 16.61 |
+
+Unified v9 margins vs lzma6 basement (ratio / encode / decode):
+docs 64 KB -0.2% / 2.34x / 1.08x; docs 256 KB -0.1% / 2.66x /
+0.90x; SciFact 64 KB +2.5% / 1.90x / 1.07x (parity yes);
+SciFact 256 KB +4.6% / 2.73x / 1.09x (parity yes); SciFact
+1 MB +7.2% / 3.33x / 0.94x. **Superiority gate (ratio +3%,
+encode 1.5x, decode 1.25x) passes nowhere this round** —
+decode 1.25x is the binding miss, docs ratio second.
+ARCHIVAL stays lzma; version 0.11.0, not 1.0.0. Fused-token
+ratio loss vs v8 is 0.4-0.6% (target <0.3% missed); decode is
+v8-class in isolated ablation (docs256 42.0 vs 42.0 MB/s,
+SciFact1M 43.8 vs 42.7) but not 55 MB/s class — the serial
+inverse-MTF expansion + LF walk, not symbol count, is now the
+bottleneck.
+
+Ablations (4x256 KB blocks): inheritance-only (2 iters,
+boosted K) encode +2-7% vs cold-12 at +0.05% bytes;
+selection-by-bits recovers cold ratio exactly at encode cost;
+cold-2-iters +0.23-0.26% bytes. Prev-literal-class contexts
+and LZP dictionary priming measured and dropped.
+
+Immune-memory dictionary (fabric): train on 10 repo docs
+(52,951-byte dictionary, 196 antibodies: representative
+excerpts + recurring substrings), held-out 6 related docs:
+stored bytes 23,502 plain -> 19,808 primed (**-15.7%**);
+dictionary storage amortizes after ~72 such objects.
+Single-object path keeps smaller actual payload (no
+regression). Primed encode is slower (plain+primed both
+tried; dictionary-history SA) — measured, documented.

@@ -52,10 +52,10 @@ class NeuralArithV6Tests(unittest.TestCase):
     def test_legacy_decode_via_registry(self):
         data = DOCS[:16384]
         codec = codecs.get_codec("neural-arith")
-        self.assertEqual(codec.version, "8")
-        # default mode is unified v8 (v0.10.0)
+        self.assertEqual(codec.version, "9")
+        # default mode is unified v9 (v0.11.0)
         encoded, params = codec.encode(data)
-        self.assertEqual(params["format_version"], 8)
+        self.assertEqual(params["format_version"], 9)
         self.assertEqual(codec.decode(encoded), data)
         # legacy streams still decode through the registry
         for mode in ("unified-v6", "optimal", "balanced", "fast",

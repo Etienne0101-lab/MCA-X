@@ -511,3 +511,18 @@ symbolization (bz2-class, ~+0.4% over lzma6 docs) and
 per-symbol serial decode at large sizes. Autopoietic
 analysis + inheritance prototype + honest 3x bounds:
 docs/AUTOPOIETIC_CODEC.md.
+
+## v0.11.0 — fused tokens, inheritance, dictionary priming
+
+Research basis: zstd dictionary training for small/related
+objects (dictionary gains concentrate in first KBs; identical
+dictionary required at decode — facebook/zstd wiki);
+artificial immune systems / clonal selection / immune memory
+(IEEE TechNav AIS topic) for antibody fitness + apoptosis;
+interleaved rANS (Giesen 2014, arXiv:1402.3392) for stream
+ILP. Measured drops: prev-literal-class contexts (table
+overhead > gain), LZP table priming from dictionary (BWT
+already captures redundancy; -1.5..+0.5%), substring-only
+dictionary (weak vs BWT; excerpt antibodies win, -15.7%
+held-out). Fused-token entropy: run/literal near-independent,
+factorized tables lose 0.4-0.6% vs v8 joint symbols.

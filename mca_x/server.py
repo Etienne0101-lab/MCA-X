@@ -342,6 +342,7 @@ class Gateway:
                 data, tenant=tenant, actor=role,
                 data_type=body.get("data_type", "bytes"),
                 codec=body.get("codec"), tier=body.get("tier"),
+                use_dictionary=bool(body.get("use_dictionary")),
                 domain_id=body.get("domain_id"),
                 memory_type=body.get("memory_type", "semantic"),
                 fidelity=body.get("fidelity", "exact"),
@@ -380,7 +381,19 @@ class Gateway:
                 as_of=body.get("as_of"),
                 limit=int(body.get("limit", 50)))}
         if method == "POST" and path == "/api/v1/mxmf/consolidate":
-            need("writer"); return 200, fabric.consolidate(tenant, actor=role)
+            need("writer"); return 200, fabric.consolidate(
+                tenant, actor=role,
+                train_dictionary=bool(body.get("train_dictionary")))
+        if method == "GET" and path == "/api/v1/mxmf/dictionary":
+            need("reader"); return 200, fabric.dictionary_report(tenant)
+        if method == "POST" and path == "/api/v1/mxmf/dictionary/train":
+            need("writer"); return 200, fabric.train_dictionary(
+                tenant, max_bytes=int(body.get("max_bytes", 65536)),
+                actor=role)
+        if method == "POST" and path == "/api/v1/mxmf/dictionary/prune":
+            need("writer"); return 200, fabric.prune_dictionary(
+                tenant, max_bytes=body.get("max_bytes"),
+                min_fitness_bits=body.get("min_fitness_bits"), actor=role)
         if method == "POST" and path == "/api/v1/mxmf/archive-record":
             need("writer")
             return 201, fabric.archive_record(body.get("record_id", ""),
@@ -421,6 +434,9 @@ def openapi_document() -> dict:
         ("/api/v1/mxmf/search",["post"]),("/api/v1/mxmf/consolidate",["post"]),
         ("/api/v1/mxmf/archive-record",["post"]),
         ("/api/v1/mxmf/predict",["post"]),("/api/v1/mxmf/codecs",["get"]),
+        ("/api/v1/mxmf/dictionary",["get"]),
+        ("/api/v1/mxmf/dictionary/train",["post"]),
+        ("/api/v1/mxmf/dictionary/prune",["post"]),
         ("/api/v1/mxmf/metrics",["get"]),
     ]:
         paths[p] = {m: {"summary": f"{m.upper()} {p}", "responses": {"200": {"description": "OK"}},

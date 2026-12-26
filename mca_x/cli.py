@@ -40,6 +40,9 @@ def main(argv=None):
     mg.add_argument("--out", default=None)
     mm = mxsub.add_parser("move"); mm.add_argument("object_id"); mm.add_argument("tier")
     ma = mxsub.add_parser("archive-record"); ma.add_argument("record_id")
+    md = mxsub.add_parser("dictionary")
+    md.add_argument("action", choices=["train", "report", "prune"])
+    md.add_argument("--max-bytes", type=int, default=65536)
     ms = mxsub.add_parser("search"); ms.add_argument("--text", default=None)
     ms.add_argument("--domain", default=None)
     bk = sub.add_parser("backup"); bk.add_argument("dest")
@@ -158,6 +161,16 @@ def main(argv=None):
             elif cmd == "archive-record":
                 print(json.dumps(fabric.archive_record(
                     args.record_id, args.tenant, actor="cli"), indent=2, default=str))
+            elif cmd == "dictionary":
+                if args.action == "train":
+                    result = fabric.train_dictionary(
+                        args.tenant, max_bytes=args.max_bytes, actor="cli")
+                elif args.action == "prune":
+                    result = fabric.prune_dictionary(
+                        args.tenant, max_bytes=args.max_bytes, actor="cli")
+                else:
+                    result = fabric.dictionary_report(args.tenant)
+                print(json.dumps(result, indent=2, default=str))
             elif cmd == "search":
                 print(json.dumps(fabric.search_manifest(
                     args.tenant, domain_id=args.domain, text=args.text),

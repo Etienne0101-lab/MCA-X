@@ -180,3 +180,14 @@ unchanged.
   incl. 200-flip corrupt sweep per mode (docs64/SciFact256/
   repetitive64) + truncations. Full suite 230 tests
   (224 pass locally, 6 Postgres CI-gated skips).
+
+- v0.11.0 neural-arith v9 unified: exact round-trips all modes
+  incl. dict (edge cases incl. random/all-bytes/0xF2/docs),
+  Python<->native byte identity incl. genes + dictionary,
+  inheritance chain + selection, missing/mismatched/version
+  dictionary refusal, fabric dictionary tenant isolation /
+  apoptosis prune / old-version decode / consolidation train /
+  rollback, v1-v8 legacy decode, corruption refusal,
+  parallel=serial (inherit=False; parallel is cold per block,
+  documented); ASAN/UBSAN clean incl. 200-flip corrupt sweep
+  per mode (interpreter-exit leaks only under LSan).

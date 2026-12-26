@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.11.0 — Neural-arith v9: inheritance + fused-token decode + immune-memory dictionary (2026-12-26)
+- Lever 1 inheritance integration: offspring segments inherit
+  parent cluster-prototype genes (2 re-clustering iterations,
+  mutation via boosted K=12/16 + finer windows), selection by
+  measured bits vs cold-12; encoder-only, decoder unchanged in
+  principle (format 9). Ablation 4x256 KB: inheritance-only
+  encode +2-7% at +0.05% bytes; selection recovers cold ratio
+  exactly. Parallel encode is cold per block (documented;
+  parallel=serial with inherit=False).
+- Lever 2 decode symbolization redesign: fused (zero-run class
+  x MTF literal class) tokens, alphabet 308, extra-bits side
+  stream, ~0.39 tokens/byte vs v8 ~0.60 symbols/byte;
+  factorized run/literal clustered CDFs; packed-alias rANS;
+  two-pass decode (symbol ILP + expansion); 16 LF chains.
+  Ratio loss vs v8 0.4-0.6% (target <0.3% missed); decode
+  v8-class (42-44 MB/s), 55 MB/s / 1.25x-lzma6 target missed —
+  serial inverse-MTF + LF walk is the bottleneck. Prev-literal
+  contexts dropped by measurement.
+- Lever 3 immune-memory dictionary at fabric level: persistent
+  tenant-isolated versioned dictionary (antibodies =
+  representative excerpts + recurring substrings, fitness =
+  bits saved, apoptosis prune into new versions, old versions
+  retained), provenance/epistemic metadata, dictionary-primed
+  LZ codec path (dictionary id+version+length in segment
+  header; missing/mismatched = clear refusal), API/CLI
+  train/report/prune, consolidation integration (never
+  auto-merge canonicals), Postgres migration 005, rollback.
+  Held-out related docs: -15.7% stored bytes; amortizes after
+  ~72 objects; single-object no-regression by actual-size
+  choice.
+- Measured vs lzma6 basement (BENCHMARKS.md v0.11.0):
+  SciFact ratio +2.5/+4.6/+7.2%, encode 1.9-3.3x, decode
+  0.94-1.09x at >=64 KB; docs ratio -0.2/-0.1%. Superiority
+  gate passes nowhere — ARCHIVAL stays lzma, 0.11.0 not 1.0.0.
+  v1-v8 streams decodable; bit-exact Python reference;
+  ASAN/UBSAN clean incl. corrupt sweep.
+
 ## 0.10.0 — Neural-arith v8: clustered-CDF BWT + LZP + autopoietic analysis (2026-12-26)
 - Unified v8 (format 8, default neural): two-pass clustered
   CDF tables (128-symbol windows, K=1/4/8 stored prototypes by

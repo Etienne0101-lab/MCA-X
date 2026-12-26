@@ -160,3 +160,23 @@ viability + inheritance prototype (viable, ratio-neutral,
 ~4x less clustering time) + evolved-quanta drop + honest 3x
 bounds in docs/AUTOPOIETIC_CODEC.md. Ablations in
 NEURAL_CODEC_RESEARCH.md v0.10.0, tables in BENCHMARKS.md.
+
+## v0.11.0 — neural-arith v9: inheritance + fused tokens + immune dictionary (2026-12-26)
+Three commissioned levers integrated: (1) inheritance —
+cluster-prototype genes reproduced across segments, mutation
+via boosted K, selection by measured bits vs cold (encoder-only,
+decoder needs no genes); (2) decode symbolization redesign —
+fused (run-class x literal-class) tokens, alphabet 308,
+~0.39 tokens/byte vs ~0.60 symbols/byte, factorized clustered
+CDFs, packed alias rANS, two-pass decode, 16 LF chains;
+(3) immune-memory dictionary at fabric level — tenant-isolated
+versioned antibody dictionary (excerpt + substring entries,
+fitness=bits saved, apoptosis prune, provenance/epistemic
+metadata), dictionary-primed LZ path with id+version in
+segment header, missing/mismatched dictionary refused, API/CLI
+train/report/prune, consolidation integration, migration 005.
+Measured: superiority gate passes nowhere (decode 1.25x
+binding miss, docs ratio second); SciFact ratio +2.5/+4.6/
++7.2%, encode 1.9-3.3x; held-out dictionary savings -15.7%
+stored bytes. ARCHIVAL stays lzma, 0.11.0 not 1.0.0.
+Tables/ablations in BENCHMARKS.md v0.11.0.

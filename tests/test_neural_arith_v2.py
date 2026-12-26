@@ -46,7 +46,7 @@ class NeuralArithV2Tests(unittest.TestCase):
         data = b"legacy neural stream, exact lossless. " * 30
         encoded_v1, _ = neural_arith.encode(data)
         codec = codecs.REGISTRY["neural-arith"]
-        self.assertEqual(codec.version, "8")
+        self.assertEqual(codec.version, "9")
         self.assertEqual(codec.decode(encoded_v1), data)
         encoded_v2, params = codec.encode(data)
         self.assertEqual(codec.decode(encoded_v2, params), data)

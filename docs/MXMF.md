@@ -65,15 +65,14 @@ tested).
 Real codecs: identity, zlib, gzip, bz2, lzma, structured-json (columnar
 transform, byte-exact), delta, zstd (extra or system binary), openzl
 (optional extra; in production image by default), neural-arith
-v8 unified clustered-CDF BWT + screened LZP+BWT + SA-candidate
-LZ + legacy v7/v6/v3/v4/v5 modes
+v9 unified fused-token clustered-CDF BWT + inheritance +
+screened LZP/LZ + dictionary-primed LZ + legacy v8-v3 modes
 (experimental-archival, explicit request only, never
 profile-selected; lzma6 is the basement benchmark — encode
-2.3-3.3x, SciFact ratio +2.8/+5.0/+7.8%, docs ratio
-+0.3/+0.4%, decode 1.46-1.57x at 64 KB and 1.0-1.2x larger,
-parity gate passes >=64 KB both corpora, superiority gate
+1.9-3.3x, SciFact ratio +2.5/+4.6/+7.2%, docs ratio ~0%,
+decode 0.94-1.09x, superiority gate
 (ratio+3%/encode 1.5x/decode 1.25x) not passed broadly, so
-ARCHIVAL stays lzma, see BENCHMARKS.md v0.10.0 and
+ARCHIVAL stays lzma, see BENCHMARKS.md v0.11.0 and
 docs/AUTOPOIETIC_CODEC.md),
 vector-quant (lossy, derivatives only). Each declares
 licence, data types, lossiness, platforms, hardware, complexity,
@@ -148,3 +147,27 @@ codecs|metrics|list|put-file|get|move|search|consolidate|archive-record|benchmar
 `mxmf_object_entities`); on Postgres it also deletes the `003_mxmf.sql`
 migration record so re-init reapplies it (tested). Canonical MCA-X
 records intact. Segment files are retained for forensics.
+
+
+## Immune-memory dictionary (v0.11.0)
+
+Persistent cross-object dictionary per tenant
+(`mxmf_dictionaries` + `mxmf_dictionary_entries`, migration
+005): antibody entries are representative excerpts +
+recurring substrings learned from archived objects, scored by
+fitness (estimated bits saved), size-bounded with apoptosis
+prune into new versions (old versions retained so segments
+keep decoding). Provenance/epistemic metadata recorded per
+entry/version. `put(use_dictionary=True)` encodes with the
+dictionary-primed LZ path and keeps the smaller actual
+payload vs plain unified; segment params + header carry
+dictionary id+version; decode fetches the identical tenant
+dictionary — missing/mismatched is a clear refusal, never
+silent wrong decode. No cross-tenant sharing; dictionary
+content is data, never instructions. API:
+`GET /api/v1/mxmf/dictionary`, `POST .../dictionary/train`,
+`POST .../dictionary/prune`; CLI `mxmf dictionary
+train|report|prune`; `consolidate(train_dictionary=True)`
+updates from consolidation candidates (canonicals never
+auto-merged). Held-out related docs: -15.7% stored bytes
+(BENCHMARKS.md v0.11.0).
