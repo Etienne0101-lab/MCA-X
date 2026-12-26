@@ -855,3 +855,42 @@ dictionary storage amortizes after ~72 such objects.
 Single-object path keeps smaller actual payload (no
 regression). Primed encode is slower (plain+primed both
 tried; dictionary-history SA) — measured, documented.
+
+## v0.12.0 architecture ranking + deployment defaults (2026-12-26)
+
+Ranking vs basement lzma6 and ceiling codecs, from the measured
+tables above (median-of-5, exact-verified, single-thread):
+
+| Rank | Architecture | Ratio vs lzma6 | Encode | Decode | Verdict |
+|---|---|---|---|---|---|
+| 1 (default) | neural-arith v9 unified + immune dictionary (fabric) | SciFact +2.5/+4.6/+7.2%, docs ~0%; dictionary -15.7% stored on held-out related docs | 1.9-3.3x | 0.90-1.09x | BALANCED/DENSITY bytes default; T3 cold tier |
+| 2 | bz2-9 | docs ratio crown (2.902/3.470), SciFact beaten at 1 MB | ~3-4x | ~0.45x | ratio reference, decode too slow for default |
+| 3 | zstd19 | ratio below v9 >=64 KB both corpora | ~1x class | fastest (CLI caveat) | decode reference |
+| 4 | lzma9e | ~= lzma6 ratio here | slowest | ~lzma6 | T4 deep archive |
+| basement | lzma6 | — | — | — | ARCHIVAL default until superiority gate (ratio+3%/enc1.5x/dec1.25x) passes broadly |
+
+Profile defaults in code (`codecs.PROFILES`, tested): BALANCED and
+DENSITY bytes = neural-arith unified (native required, honest
+zlib/lzma fallback recorded), immune dictionary enabled in fabric
+profiles (actual-size choice, no single-object regression);
+RESPONSIVENESS identity; LOW-POWER-EDGE zlib deferred; ARCHIVAL
+lzma with neural-arith as named candidate.
+
+Defect fix (screening cost bound): docs-1 MB repetitive unified
+encode 0.81 -> 4.82 MB/s (parent corpus construction, median-of-3)
+at ratio 4.941 -> 4.918 (-0.5%); LZ DP trial now requires sampled
+mean match in (24,256] AND best-so-far ratio <4, LZP trial screen
+tightened 0.90 -> 0.80 transformed size. Repetitive class still
+selects LZP (390 B vs bwt 463 B on 128 KiB repeated text).
+Regression test: tests/test_deployment_prep.py.
+
+Load/startup (dev VM, SQLite seeded, rate limit raised):
+import mca_x.server 0.29 s; 16 clients x 25 reasoning queries =
+400 requests, 0 errors, p50 115 ms, p95 196 ms, ~105 req/s,
+RSS ~35 MB, graceful SIGTERM exit 0, structured JSON logs.
+Default rate limit 240/min/IP returns 429 by design (161/400 in
+the unraised run). Backup/restore drill: SQLite backup + restore
+verified incl. mxmf_dictionaries (1) / entries (118) / objects (6)
+after dictionary training. Docker build/run proof boundary: no
+Docker in dev VM; image/compose/APK proofs run in CI after
+Stephen pastes the final workflow.

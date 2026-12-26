@@ -68,9 +68,15 @@ class NeuralArithTests(unittest.TestCase):
         codec = codecs.REGISTRY["neural-arith"]
         self.assertFalse(codec.lossy)
         self.assertEqual(codec.compatibility, "experimental-archival")
+        # v0.12.0 ranked defaults: BALANCED/DENSITY bytes default
+        # to neural-arith; ARCHIVAL never auto-selects it (gate).
+        self.assertEqual(codecs.PROFILES["BALANCED"]["bytes"],
+                         "neural-arith")
+        self.assertEqual(codecs.PROFILES["DENSITY"]["bytes"],
+                         "neural-arith")
+        self.assertNotEqual(codecs.PROFILES["ARCHIVAL"]["bytes"],
+                            "neural-arith")
         for profile in codecs.PROFILES.values():
-            # v0.6.0: named ARCHIVAL candidate only; never a default
-            self.assertNotEqual(profile.get("bytes"), "neural-arith")
             self.assertNotEqual(profile.get("structured"), "neural-arith")
         status = specialized.NeuralArchiveEngine().status()
         self.assertFalse(status["auto_selected"])

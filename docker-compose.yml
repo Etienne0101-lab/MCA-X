@@ -26,6 +26,11 @@ services:
       MCA_X_TENSORS: ${MCA_X_TENSORS:-1}
       MCA_X_HDC: ${MCA_X_HDC:-1}
       MCA_X_LEARNED_ROUTING: ${MCA_X_LEARNED_ROUTING:-auto}
+      MXMF_PROFILE: ${MXMF_PROFILE:-BALANCED}
+      MXMF_ENCRYPT: ${MXMF_ENCRYPT:-}
+      MXMF_ENCRYPTION_KEY: ${MXMF_ENCRYPTION_KEY:-}
+      MCA_X_REQUEST_TIMEOUT_SECS: ${MCA_X_REQUEST_TIMEOUT_SECS:-30}
+      MCA_X_LOG_LEVEL: ${MCA_X_LOG_LEVEL:-INFO}
     depends_on:
       postgres:
         condition: service_healthy

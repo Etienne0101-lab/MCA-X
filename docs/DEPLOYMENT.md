@@ -1,4 +1,4 @@
-# MCA-X deployment runbook (v0.3.0)
+# MCA-X deployment runbook (v0.12.0)
 
 MCA-X is a deployable service, not a simulation: fail-closed auth,
 structured logging, health/readiness, Prometheus metrics, real ingestion,
@@ -6,6 +6,80 @@ real embedding/LLM provider adapters, a Postgres+pgvector backend, and a
 one-command Docker deployment with automatic TLS. This runbook is honest
 about which steps are yours (host, domain, keys) — nobody can provision
 those for you.
+
+## Stephen runbook — exact sequence (v0.12.0)
+
+Everything below marked **STEPHEN-ONLY** needs your accounts/host/keys;
+Muse does not sign up, spend, or enter secret values. Secret *names*
+are listed; values go only into `.env` on your host, never chat/repo.
+
+### 1. Paste the final CI workflow (STEPHEN-ONLY, one paste)
+Open https://github.com/Etienne0101-lab/MCA-X/edit/main/.github/workflows/mca-x-ci.yml
+replace the whole file with `ci/mca-x-ci.yml` from this release, commit.
+Jobs: tests 3.11/3.12, docker build+run+compose render+deploy
+dry-run, postgres migrations 001-005 + integration + pg_dump drill,
+android APK, native parity. Watch for the failure-email watch to
+report; silence is not proof of green.
+
+### 2. Choose a host (STEPHEN-ONLY signup)
+| Option | Sizing | Cost class | Notes |
+|---|---|---|---|
+| Oracle Cloud Always Free ARM | 4 OCPU / 24 GB | $0 | Multi-arch Python image; capacity varies by region |
+| VPS (Hetzner/DigitalOcean/Linode class) | 2 vCPU / 4 GB | low monthly | Simplest; compose limits app+postgres to 2 CPU/2 GB each |
+| Existing machine | 2 CPU / 4 GB free | $0 | Needs ports 80/443 reachable for TLS |
+Install Docker Engine + compose plugin on the host.
+
+### 3. Domain / DNS (STEPHEN-ONLY)
+Point an A record (and AAAA if IPv6) for your domain at the host IP;
+open inbound 80/443. No domain: `MCA_X_DOMAIN=:80` plain HTTP,
+private network only.
+
+### 4. Configure .env on the host (STEPHEN-ONLY values)
+```bash
+git clone https://github.com/Etienne0101-lab/MCA-X && cd MCA-X
+cp .env.example .env
+python3 -m mca_x create-key --role admin   # -> MCA_X_API_KEYS value
+python3 -m mca_x create-key --role reader  # optional second key
+```
+Fill in `.env`: `MCA_X_API_KEYS`, `MCA_X_DOMAIN`,
+`POSTGRES_PASSWORD` (long random). Provider keys (names only here):
+`NVIDIA_API_KEY` (Nemotron default) and/or `MINIMAX_API_KEY`
+(fallback) from those providers' consoles; embeddings
+`MCA_X_EMBEDDING_BASE_URL` + `MCA_X_EMBEDDING_MODEL` +
+`MCA_X_EMBEDDING_API_KEY` from your embedding provider, or local
+Ollama/llama.cpp/vLLM. No Gemma anywhere. `MXMF_PROFILE=BALANCED`
+is the ranked default (unified neural-arith + immune dictionary;
+ARCHIVAL stays lzma per superiority gate).
+
+### 5. Dry-run, then deploy
+```bash
+bash scripts/deploy.sh --dry-run   # preflight only, starts nothing
+./scripts/deploy.sh                # build + up + ready wait
+```
+
+### 6. Verify checklist
+```bash
+curl -s https://YOUR_DOMAIN/api/v1/health
+curl -s https://YOUR_DOMAIN/api/v1/ready
+curl -s -X POST https://YOUR_DOMAIN/api/v1/ingest \
+  -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.org","domain_id":"general_knowledge"}'
+curl -s -X POST https://YOUR_DOMAIN/api/v1/reasoning/query \
+  -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"query":"What does the example domain page say?"}'
+curl -s https://YOUR_DOMAIN/api/v1/metrics/prometheus -H "X-API-Key: $KEY"
+python3 -m mca_x.mxmf.benchmark --codec-parity   # on host, optional
+```
+
+### 7. Rollback
+```bash
+docker compose down                 # stop; volumes preserved
+git checkout <previous-release>     # prior code
+./scripts/deploy.sh                 # rebuild + up
+./scripts/restore.sh <backup>       # only if schema/data must revert
+```
+Migrations are additive (001-005); backups via `./scripts/backup.sh`
+store encrypted, off-host, and test restores.
 
 ## What you need (operator-supplied)
 
@@ -58,8 +132,10 @@ curl -s -X POST https://your.domain/api/v1/reasoning/query \
   running more app replicas behind Caddy — Postgres is the shared state.
 - **Single-node SQLite profile:** run the image (or bare Python) alone
   with `MCA_X_DB` on a volume, no `DATABASE_URL`. WAL mode, thread-safe,
-  proven under a 16-client load smoke (400 requests, 0 errors, p95
-  ~319 ms on the dev VM). Labelled single-node: one writer process, no
+  proven under a 16-client load smoke (400 requests, 0 errors,
+  p50 115 ms / p95 196 ms / ~105 req/s, RSS ~35 MB, dev VM
+  v0.12.0, rate limit raised for measurement; default
+  240/min/IP returns 429 by design). Labelled single-node: one writer process, no
   horizontal scaling. Right for personal/edge deployments.
 - Retrieval scans candidate records in-process with a BM25 index cache
   and a 300-candidate rerank prefilter; measured p50 ~105 ms/query on a
@@ -186,14 +262,17 @@ compose files render; GPU execution needs your host.
   default. Bare-metal: `pip install 'mca-x[openzl]'` (format-aware,
   BSD), `pip install 'mca-x[zstd]'`. Absent codecs are reported
   unavailable and policy falls back honestly; historical objects keep
-  codec name+version+params. Neural arithmetic coding is built in
-  (stdlib) but experimental-archival: explicit request only.
+  codec name+version+params. Neural-arith unified v9 is the BALANCED/DENSITY bytes default
+  (native accelerator built into the image; honest zlib/lzma
+  fallback recorded if native is absent) with the immune-memory
+  dictionary enabled in fabric profiles; ARCHIVAL stays lzma
+  until the superiority gate passes broadly (v0.12.0 ranking).
 - Encryption at rest: `pip install 'mca-x[encryption]'`,
   `MXMF_ENCRYPT=1`, `MXMF_ENCRYPTION_KEY=<Fernet key>` (env only,
   fail-closed). Losing the key loses encrypted segments — back it up
   in your secret manager, never in the repo.
 - Postgres profile: MXMF fabric runs on Postgres with full parity
-  (segments as BYTEA rows; migrations 003+004 applied by the runner).
+  (segments as BYTEA rows; migrations 003-005 applied by the runner).
   Same endpoints/CLI on both profiles.
 - Rollback: `MemoryFabric.rollback()` drops `mxmf_*` tables (canonical
   records untouched); on Postgres it also clears the 003 migration

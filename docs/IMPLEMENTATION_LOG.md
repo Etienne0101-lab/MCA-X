@@ -180,3 +180,12 @@ binding miss, docs ratio second); SciFact ratio +2.5/+4.6/
 +7.2%, encode 1.9-3.3x; held-out dictionary savings -15.7%
 stored bytes. ARCHIVAL stays lzma, 0.11.0 not 1.0.0.
 Tables/ablations in BENCHMARKS.md v0.11.0.
+
+## v0.12.0 — deployment preparation (2026-12-26)
+Ranked codec architecture vs basement/ceiling benchmarks; profile
+defaults to unified v9 + immune dictionary (ARCHIVAL lzma per
+gate); screening cost-bound defect fix (repetitive unified encode
+0.81 -> 4.82 MB/s); native/registry caching; deploy dry-run;
+compose env passthrough; Stephen runbook + security checklist;
+load/backup drills measured. Next codec round later today per
+Stephen; deployment awaits CI paste + host/domain/keys.

@@ -6,6 +6,16 @@ model-independent cognitive substrate: the LLM does generative language
 reasoning; MCA-X supplies persistent, typed, structured, evidence-aware,
 cross-domain memory and reasoning orchestration.
 
+**Release v0.12.0 — deployment preparation: ranked profile
+defaults, screening defect fix, Stephen runbook.** BALANCED/
+DENSITY bytes default to unified v9 neural-arith + immune
+dictionary (highest-ranking measured architecture vs lzma6
+basement / bz2-9 / zstd19 / lzma9e ceiling; ARCHIVAL stays lzma
+per superiority gate), repetitive-input unified encode collapse
+fixed (0.81 -> 4.82 MB/s), deploy --dry-run preflight, exact
+STEPHEN-ONLY runbook in docs/DEPLOYMENT.md. Next codec round
+continues later; deployment needs only CI paste + host/domain/keys.
+
 **Release v0.11.0 — neural-arith v9: inheritance integration,
 fused-token decode symbolization, immune-memory dictionary.**
 Cluster-prototype genes inherited across segments (mutation +

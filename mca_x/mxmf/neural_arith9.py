@@ -923,7 +923,7 @@ def _encode_block_py(data, mode, genes=None, inherit=True,
             best, best_info = cand, {"path": "dict-lz"}
     if len(data) >= 32768:
         transformed = _v8.lzp_encode(data)
-        if len(transformed) < 0.90 * len(data):
+        if len(transformed) < 0.80 * len(data):
             tsa, trank, _ = _v8._sa_rank_lcp(transformed)
             payload2, genes2, info2 = _ft_encode_py(
                 transformed, tsa, trank, genes, inherit,
@@ -931,7 +931,12 @@ def _encode_block_py(data, mode, genes=None, inherit=True,
             cand = bytes([2]) + struct.pack("<I", len(transformed)) + payload2
             if len(cand) < len(best):
                 best, best_genes, best_info = cand, genes2, info2
-    if _v7._sample_mean_match(data, sa, rank, lcp) > 24:
+    # Cost-bounded LZ trial (v0.12.0 defect fix, mirrors native):
+    # full DP trial collapses encode on highly repetitive inputs
+    # while BWT/LZP already ratio >4 there. Trial only when mean
+    # match moderate AND best-so-far ratio < 4.
+    mean_match = _v7._sample_mean_match(data, sa, rank, lcp)
+    if 24 < mean_match <= 256 and len(best) * 4 >= len(data):
         cand = bytes([1]) + _v7._lz_encode_py(data, sa, rank, lcp)
         if len(cand) < len(best):
             best, best_info = cand, {"path": "lz"}
@@ -1013,9 +1018,15 @@ def _genes_from_buffer(buf):
     return {"k": k, "proto_run": proto_run, "proto_lit": proto_lit}
 
 
+_NATIVE_V9_CACHE = {"lib": None, "checked": False}
+
+
 def _native_v9():
+    if _NATIVE_V9_CACHE["checked"]:
+        return _NATIVE_V9_CACHE["lib"]
     lib = _v2.native_lib()
     if lib is None or not hasattr(lib, "mxna_encode_block_v9"):
+        _NATIVE_V9_CACHE.update(lib=None, checked=True)
         return None
     lib.mxna_encode_block_v9.argtypes = [
         ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
@@ -1028,6 +1039,7 @@ def _native_v9():
         ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
         ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
     lib.mxna_decode_block_v9.restype = ctypes.c_int
+    _NATIVE_V9_CACHE.update(lib=lib, checked=True)
     return lib
 
 

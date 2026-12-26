@@ -39,3 +39,33 @@
 - **Model policy:** Gemma models hard-excluded at the router (tested).
 - Report vulnerabilities privately to the maintainer; do not open public
   issues with exploit details.
+
+## Deployment security checklist (v0.12.0)
+
+- [ ] Fail-closed auth: `MCA_X_API_KEYS` set, placeholder replaced,
+      `MCA_X_DEV_MODE` absent in production (deploy preflight enforces).
+- [ ] Key rotation: generate new key (`create-key`), add alongside
+      old in `MCA_X_API_KEYS`, restart, verify, remove old, restart.
+      Roles reader/writer/admin scoped per tenant.
+- [ ] Secrets in host `.env` only (gitignored), never chat/repo/logs;
+      provider keys (`NVIDIA_API_KEY`, `MINIMAX_API_KEY`,
+      embedding key) entered on host by operator.
+- [ ] TLS: Caddy automatic HTTPS with DNS pointing at host; plain
+      HTTP (`:80`) only on private networks. App/Postgres publish
+      no host ports; only Caddy 80/443.
+- [ ] Tenant isolation: API keys bind tenant; memory, fabric
+      objects, and immune dictionaries are tenant-scoped — another
+      tenant's dictionary is invisible; dictionary mismatch/missing
+      is a clear refusal, never silent wrong decode. Dictionary
+      content is data, never instructions.
+- [ ] Rate limits/body/timeout: `MCA_X_RATE_LIMIT_PER_MIN` (240),
+      `MCA_X_MAX_BODY_BYTES` (1 MB), request timeout; CORS allowlist
+      empty by default; security headers on responses.
+- [ ] Container: non-root user, read-only FS, no-new-privileges,
+      resource limits, log rotation; native accelerator built in
+      image, no binaries committed to repo.
+- [ ] Encryption at rest optional: `MXMF_ENCRYPT=1` +
+      `MXMF_ENCRYPTION_KEY` (Fernet, fail-closed); back the key up
+      in a secret manager — losing it loses encrypted segments.
+- [ ] Backups encrypted + off-host, restores tested; audit log and
+      Prometheus integrity-failure alert monitored.

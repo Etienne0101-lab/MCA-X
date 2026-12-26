@@ -4,10 +4,16 @@
 # DNS for MCA_X_DOMAIN pointing at this host (for automatic TLS).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+DRY_RUN=0
+[ "${1:-}" = "--dry-run" ] && DRY_RUN=1
 
 fail() { echo "DEPLOY PREFLIGHT FAILED: $*" >&2; exit 1; }
-command -v docker >/dev/null || fail "docker not found — install Docker Engine first (docs/DEPLOYMENT.md)"
-docker compose version >/dev/null 2>&1 || fail "docker compose plugin not found"
+if [ "$DRY_RUN" = "0" ]; then
+  command -v docker >/dev/null || fail "docker not found — install Docker Engine first (docs/DEPLOYMENT.md)"
+  docker compose version >/dev/null 2>&1 || fail "docker compose plugin not found"
+else
+  echo "dry-run: docker checks skipped (preflight only, nothing started)"
+fi
 [ -f .env ] || fail ".env missing — cp .env.example .env and fill it in"
 set -a; . ./.env; set +a
 [ -n "${MCA_X_API_KEYS:-}" ] || fail "MCA_X_API_KEYS is empty (auth is fail-closed)"
@@ -19,6 +25,11 @@ if [ "${MCA_X_DEV_MODE:-}" = "1" ]; then
   fail "MCA_X_DEV_MODE=1 disables authentication — remove it for production"
 fi
 echo "preflight ok: domain=${MCA_X_DOMAIN} (TLS via Caddy unless :80/localhost)"
+if [ "$DRY_RUN" = "1" ]; then
+  echo "dry-run ok: would run: docker compose up -d --build"
+  echo "then wait for GET /api/v1/ready; rollback: docker compose down (volumes preserved)"
+  exit 0
+fi
 
 docker compose up -d --build
 

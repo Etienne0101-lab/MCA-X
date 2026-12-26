@@ -191,3 +191,10 @@ unchanged.
   parallel=serial (inherit=False; parallel is cold per block,
   documented); ASAN/UBSAN clean incl. 200-flip corrupt sweep
   per mode (interpreter-exit leaks only under LSan).
+- v0.12.0 deployment prep: ranked profile defaults tested vs
+  docs, screening-collapse regression test, deploy --dry-run
+  preflight exercised, load smoke 400/0 errors p50 115 ms
+  p95 196 ms, backup/restore drill incl. dictionary tables,
+  health/ready/metrics/prometheus + graceful shutdown verified
+  locally (SQLite); Docker/compose/APK proofs in CI after
+  Stephen pastes final workflow (no Docker in dev VM).

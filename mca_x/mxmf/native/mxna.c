@@ -3754,7 +3754,7 @@ int mxna_encode_block_v8(const uint8_t*in,int n,uint8_t*out,int out_cap,
       uint8_t*transformed=(uint8_t*)malloc((size_t)tcap);
       if(transformed){
         int tlen=lzp8_encode(in,n,transformed,tcap);
-        if(tlen>=0&&(long)tlen*10<(long)n*9){
+        if(tlen>=0&&(long)tlen*5<(long)n*4){
           uint8_t*tmp=(uint8_t*)malloc((size_t)out_cap);
           if(tmp){
             int*tsa=NULL; int*trank=NULL;
@@ -3778,7 +3778,13 @@ int mxna_encode_block_v8(const uint8_t*in,int n,uint8_t*out,int out_cap,
         free(transformed);
       }
     }
-    if(rc>=0&&v7_sample_mean_match(n,sa,rankv,lcp)>24){
+    /* Cost-bounded LZ trial (v0.12.0 defect fix): the full DP
+       trial collapses encode on highly repetitive inputs (mean
+       match in the hundreds, candidate explosion) while BWT/LZP
+       already ratio >4 there, bounding possible LZ gain. Trial
+       only when mean match is moderate AND best-so-far ratio <4. */
+    int mean_match=v7_sample_mean_match(n,sa,rankv,lcp);
+    if(rc>=0&&mean_match>24&&mean_match<=256&&(long)rc*4>=(long)n){
       uint8_t*tmp=(uint8_t*)malloc((size_t)out_cap);
       if(tmp){
         int rl=lz7_encode(in,n,sa,rankv,lcp,tmp,out_cap);
@@ -4887,7 +4893,7 @@ int mxna_encode_block_v9(const uint8_t*in,int n,uint8_t*out,int out_cap,
       uint8_t*transformed=(uint8_t*)malloc((size_t)tcap);
       if(transformed){
         int tlen=lzp8_encode(in,n,transformed,tcap);
-        if(tlen>=0&&(long)tlen*10<(long)n*9){
+        if(tlen>=0&&(long)tlen*5<(long)n*4){
           uint8_t*tmp=(uint8_t*)malloc((size_t)out_cap);
           if(tmp){
             int*tsa=NULL; int*trank=NULL;
@@ -4916,7 +4922,9 @@ int mxna_encode_block_v9(const uint8_t*in,int n,uint8_t*out,int out_cap,
         free(transformed);
       }
     }
-    if(rc>=0&&v7_sample_mean_match(n,sa,rankv,lcp)>24){
+    /* Cost-bounded LZ trial (v0.12.0 defect fix): see v8 note. */
+    int mean_match=v7_sample_mean_match(n,sa,rankv,lcp);
+    if(rc>=0&&mean_match>24&&mean_match<=256&&(long)rc*4>=(long)n){
       uint8_t*tmp=(uint8_t*)malloc((size_t)out_cap);
       if(tmp){
         int rl=lz7_encode(in,n,sa,rankv,lcp,tmp,out_cap);

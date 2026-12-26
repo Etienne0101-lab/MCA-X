@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.12.0 — Deployment preparation: ranked defaults + defect fix + runbook (2026-12-26)
+- Architecture ranking vs lzma6 basement + bz2-9/zstd19/lzma9e
+  ceiling (BENCHMARKS.md): unified v9 + immune dictionary ranks
+  first overall (encode 1.9-3.3x, SciFact ratio superior, docs
+  parity, decode ~parity; bz2 docs ratio crown at ~half decode;
+  zstd19 decode crown, ratio below v9). Profile defaults set to
+  highest-ranking measured architecture: BALANCED/DENSITY bytes
+  neural-arith unified (native required, honest zlib/lzma
+  fallback recorded), immune dictionary enabled in fabric
+  profiles (actual-size choice), T3 cold tier neural-arith;
+  RESPONSIVENESS identity, LOW-POWER-EDGE zlib deferred,
+  ARCHIVAL stays lzma (superiority gate not passed broadly).
+  Defaults tested against docs.
+- Defect fix: repetitive-input unified encode collapse
+  (0.81 -> 4.82 MB/s at 1 MB, ratio -0.5%) via cost-bounded LZ
+  DP trial (mean match in (24,256] AND best ratio <4) and LZP
+  screen tightened 0.90 -> 0.80; native + Python reference
+  mirrored; regression test.
+- Optimization: native-lib/registry-report caching; startup
+  import 0.29 s, RSS ~35 MB, load smoke 400 req 0 errors
+  p50 115 ms p95 196 ms ~105 req/s (rate limit raised;
+  default 240/min 429 by design), graceful SIGTERM.
+- Deployment package: deploy.sh --dry-run preflight (tested),
+  compose MXMF env passthrough, CI final single file (deploy
+  dry-run + neural-available assertions), backup/restore drill
+  incl. dictionary tables, security checklist, Stephen runbook
+  (CI paste -> host -> DNS -> .env names -> deploy -> verify ->
+  rollback; STEPHEN-ONLY steps marked, secret names only).
+  Docker/APK proof boundary: CI after workflow paste.
+
 ## 0.11.0 — Neural-arith v9: inheritance + fused-token decode + immune-memory dictionary (2026-12-26)
 - Lever 1 inheritance integration: offspring segments inherit
   parent cluster-prototype genes (2 re-clustering iterations,

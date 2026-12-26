@@ -75,7 +75,11 @@ CREATE TABLE IF NOT EXISTS mxmf_artifacts(
 
 TIER_CODEC = {  # (data_type-agnostic default per tier; policy still applies)
     "T1": ("zlib", {"level": 1}), "T2": (None, {}),
-    "T3": ("lzma", {"preset": 6}), "T4": ("lzma", {"preset": 9}),
+    # T3 cold: unified v9 (encode >> lzma6, ratio >= basement on
+    # SciFact / parity docs); T4 deep archive stays lzma9 per
+    # superiority gate (v0.12.0 ranking, docs/BENCHMARKS.md).
+    "T3": ("neural-arith", {"mode": "unified"}),
+    "T4": ("lzma", {"preset": 9}),
 }
 
 
@@ -314,7 +318,7 @@ class MemoryFabric:
     # ----------------------------------------------------------------- put
     def put(self, data: bytes, *, tenant="default", actor="system",
             data_type="bytes", codec=None, tier=None,
-            use_dictionary=False, **obj_kwargs) -> dict:
+            use_dictionary=None, **obj_kwargs) -> dict:
         if not isinstance(data, (bytes, bytearray)):
             raise ValidationError("MXMF put expects bytes")
         data = bytes(data)
@@ -323,6 +327,14 @@ class MemoryFabric:
         tier = tier or acmm.assign_tier(obj, score["score"], self.profile)
         if tier == "T0":
             tier = "T1"  # T0 is a cache overlay; persistent tier is >= T1
+        if use_dictionary is None:
+            # Profile default (v0.12.0): immune dictionary on for
+            # fabric profiles; actual-size choice prevents
+            # single-object regression. Only plain bytes objects.
+            use_dictionary = bool(
+                codecs.PROFILES.get(self.profile, {}).get("dictionary")
+                and data_type == "bytes" and codec is None
+                and tier in ("T2", "T3"))
         if use_dictionary:
             encoded, meta = self._encode_with_dictionary(
                 data, tenant, obj["fidelity_requirement"])
@@ -373,6 +385,9 @@ class MemoryFabric:
             return codecs.encode_with_policy(data, data_type, fidelity,
                                              self.profile, requested=codec)
         tier_codec, params = TIER_CODEC.get(tier, (None, {}))
+        if tier_codec == "neural-arith" and not \
+                codecs.REGISTRY["neural-arith"].available():
+            tier_codec, params = "lzma", {"preset": 6}
         if tier_codec and data_type == "bytes":
             return codecs.encode_with_policy(data, data_type, fidelity,
                                              self.profile,
@@ -596,6 +611,14 @@ class MemoryFabric:
         actual payload vs plain unified (single-object no-regression).
         Segment params carry dictionary id+version (never the bytes)."""
         entry = self.get_dictionary(tenant)
+        if not codecs.REGISTRY["neural-arith"].available():
+            # No native accelerator: profile default fallback,
+            # dictionary priming deferred (recorded honestly).
+            plain, plain_meta = codecs.encode_with_policy(
+                data, "bytes", fidelity, self.profile)
+            plain_meta["params"] = {**plain_meta["params"],
+                                    "dictionary": "native-unavailable"}
+            return plain, plain_meta
         plain, plain_meta = codecs.encode_with_policy(
             data, "bytes", fidelity, self.profile,
             requested="neural-arith", params={"mode": "unified"})
@@ -678,6 +701,13 @@ class MemoryFabric:
             "SELECT MAX(version) AS v FROM mxmf_dictionaries "
             "WHERE tenant_id=?", (tenant,)).fetchone()
         version = int(row["v"] or 0) + 1
+        # Near-identical objects can yield duplicate antibody ids;
+        # dedupe (first wins) instead of crashing on the PK.
+        seen_ids = set(); unique_entries = []
+        for e in entries:
+            if e["entry_id"] not in seen_ids:
+                seen_ids.add(e["entry_id"]); unique_entries.append(e)
+        entries = unique_entries
         dictionary_id = sha256_hex(dictionary)[:16]
         fitness = sum(e["fitness_bits_saved"] for e in entries)
         metadata = {**metadata,

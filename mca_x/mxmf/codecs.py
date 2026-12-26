@@ -390,6 +390,14 @@ class NeuralArith(Codec):
                    "(inheritance is sequential); pure-Python "
                    "fallback identical bytes but slow")
     compatibility = "experimental-archival"
+    def available(self):
+        # Deployment default requires native speed; pure-Python
+        # reference remains for explicit force_reference use.
+        try:
+            from . import neural_arith9
+            return neural_arith9.native_status()["available"]
+        except Exception:
+            return False
     MODES = ("unified", "bwt", "lzp-bwt", "lz", "dict",
              "unified-v8", "bwt-v8", "lzp-bwt-v8", "lz-v8",
              "unified-v7", "bwt-v7", "lz-v7", "unified-v6",
@@ -539,25 +547,53 @@ def get_codec(name: str) -> Codec:
     return codec
 
 
+_REGISTRY_REPORT_CACHE: list[dict] | None = None
+
+
 def registry_report() -> list[dict]:
-    return [REGISTRY[n].describe() for n in sorted(REGISTRY)]
+    global _REGISTRY_REPORT_CACHE
+    if _REGISTRY_REPORT_CACHE is None:
+        _REGISTRY_REPORT_CACHE = [REGISTRY[n].describe()
+                                  for n in sorted(REGISTRY)]
+    return [dict(r) for r in _REGISTRY_REPORT_CACHE]
 
 
 # ------------------------------------------------------------------ policy
 # Named, benchmarked profiles. Stacking happens ONLY inside these.
+# Deployment defaults = highest-ranking measured architecture per
+# profile (v0.12.0 ranking in docs/BENCHMARKS.md): unified v9
+# neural-arith encodes 1.9-3.3x lzma6 at SciFact-superior /
+# docs-parity ratio and ~parity decode, beating zstd19 ratio and
+# bz2-9 decode; bz2-9 keeps docs ratio crown at half the decode;
+# lzma9e ~= lzma6. ARCHIVAL stays lzma: superiority gate
+# (ratio+3%/enc1.5x/dec1.25x) not passed broadly. Immune
+# dictionary enabled where fabric objects repeat (actual-size
+# choice, no single-object regression). Neural defaults require
+# the native accelerator; without it select_codec falls back to
+# zlib honestly (recorded in metadata), never slow reference.
 PROFILES = {
     "RESPONSIVENESS": {"structured": "identity", "bytes": "identity",
-                       "vector_bits": 8, "tier_bias": -1},
-    "BALANCED": {"structured": "structured-json", "bytes": "zlib",
-                 "vector_bits": 4, "tier_bias": 0},
-    "DENSITY": {"structured": "openzl", "bytes": "lzma",
-                "vector_bits": 3, "tier_bias": 1},
+                       "vector_bits": 8, "tier_bias": -1,
+                       "dictionary": False},
+    "BALANCED": {"structured": "structured-json",
+                 "bytes": "neural-arith",
+                 "bytes_params": {"mode": "unified"},
+                 "bytes_fallback": "zlib",
+                 "vector_bits": 4, "tier_bias": 0,
+                 "dictionary": True},
+    "DENSITY": {"structured": "openzl", "bytes": "neural-arith",
+                "bytes_params": {"mode": "unified"},
+                "bytes_fallback": "lzma",
+                "vector_bits": 3, "tier_bias": 1,
+                "dictionary": True},
     "LOW-POWER-EDGE": {"structured": "zlib", "bytes": "zlib",
                        "vector_bits": 4, "tier_bias": 0,
-                       "deferred_compression": True},
+                       "deferred_compression": True,
+                       "dictionary": False},
     "ARCHIVAL": {"structured": "lzma", "bytes": "lzma",
                  "vector_bits": 2, "tier_bias": 2,
-                 "archival_candidate": "neural-arith"},
+                 "archival_candidate": "neural-arith",
+                 "dictionary": True},
 }
 
 
@@ -589,16 +625,23 @@ def select_codec(data_type: str = "bytes", fidelity: str = "exact",
         return REGISTRY[name]
     if data_type == "numeric_bytes":
         return REGISTRY["delta"]
-    # unknown / generic bytes: safe proven lossless fallback
+    # unknown / generic bytes: profile default, honest fallback
     name = prof["bytes"]
     codec = REGISTRY[name]
-    return codec if codec.available() else REGISTRY["zlib"]
+    if codec.available():
+        return codec
+    return REGISTRY[prof.get("bytes_fallback", "zlib")]
 
 
 def encode_with_policy(data: bytes, data_type="bytes", fidelity="exact",
                        profile="BALANCED", requested=None, params=None):
     codec = select_codec(data_type, fidelity, profile, requested)
     p = dict(params or {})
+    if not requested and data_type == "bytes":
+        prof = PROFILES.get(profile, PROFILES["BALANCED"])
+        if codec.name == prof.get("bytes"):
+            for k, v in (prof.get("bytes_params") or {}).items():
+                p.setdefault(k, v)
     if codec.name == "vector-quant" and "bits" not in p:
         p["bits"] = PROFILES.get(profile, PROFILES["BALANCED"])["vector_bits"]
     encoded, used = codec.encode(data, p)
@@ -611,7 +654,8 @@ def encode_with_policy(data: bytes, data_type="bytes", fidelity="exact",
 
 def decode_with_meta(encoded: bytes, meta: dict) -> bytes:
     codec = get_codec(meta["codec"])
-    if not codec.available():
+    # neural-arith always decodable via bit-exact reference
+    if codec.name != "neural-arith" and not codec.available():
         raise CodecUnavailable(
             f"decoder for '{meta['codec']}' v{meta.get('codec_version')} "
             "unavailable; object preserved, install the codec extra")

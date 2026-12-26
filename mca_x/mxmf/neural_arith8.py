@@ -592,12 +592,14 @@ def _encode_block_py(data, mode):
     candidates = [(len(ctx), 0, ctx)]
     if len(data) >= 32768:
         transformed = lzp_encode(data)
-        if len(transformed) < 0.90 * len(data):
+        if len(transformed) < 0.80 * len(data):
             tsa, trank, _ = _sa_rank_lcp(transformed)
             payload = (bytes([2]) + struct.pack("<I", len(transformed))
                        + _ctx_bwt_encode_py(transformed, tsa, trank))
             candidates.append((len(payload), 1, payload))
-    if _v7._sample_mean_match(data, sa, rank, lcp) > 24:
+    # Cost-bounded LZ trial (v0.12.0 defect fix, mirrors native)
+    mean_match = _v7._sample_mean_match(data, sa, rank, lcp)
+    if 24 < mean_match <= 256 and min(c[0] for c in candidates) * 4 >= len(data):
         payload = bytes([1]) + _v7._lz_encode_py(data, sa, rank, lcp)
         candidates.append((len(payload), 2, payload))
     candidates.sort(key=lambda c: (c[0], c[1]))
