@@ -7,9 +7,12 @@ import glob
 import lzma
 import os
 import random
-import statistics
-import time
 import unittest
+
+try:
+    from tests._ci_timing import best_ms, best_ms_out, floor, slack
+except ImportError:  # discover -s tests (top-level modules)
+    from _ci_timing import best_ms, best_ms_out, floor, slack
 
 from mca_x.mxmf import (codecs, neural_arith, neural_arith2,
                         neural_arith3, neural_arith4)
@@ -146,35 +149,26 @@ class NeuralArithV45Tests(unittest.TestCase):
         if len(data) < 65536:
             self.skipTest("docs corpus too small")
 
-        def median_ms(fn, repeats=5):
-            out = fn()
-            ts = []
-            for _ in range(repeats):
-                t0 = time.perf_counter()
-                out = fn()
-                ts.append((time.perf_counter() - t0) * 1000)
-            return out, statistics.median(ts)
-
-        enc5, enc5_ms = median_ms(
+        enc5, enc5_ms = best_ms_out(
             lambda: neural_arith4.encode_v5(data, mode="decode-fast")[0])
-        _back, dec5_ms = median_ms(lambda: neural_arith4.decode_v5(enc5))
-        enc4, _enc4_ms = median_ms(
+        _back, dec5_ms = best_ms_out(lambda: neural_arith4.decode_v5(enc5))
+        enc4, _enc4_ms = best_ms_out(
             lambda: neural_arith4.encode_v4(data, mode="fast")[0],
-            repeats=3)
-        _back4, dec4_ms = median_ms(
-            lambda: neural_arith4.decode_v4(enc4), repeats=3)
-        lz, lz_enc_ms = median_ms(lambda: lzma.compress(data, preset=6))
-        _lzback, lz_dec_ms = median_ms(lambda: lzma.decompress(lz))
+            reps=5)
+        _back4, dec4_ms = best_ms_out(
+            lambda: neural_arith4.decode_v4(enc4), reps=5)
+        lz, lz_enc_ms = best_ms_out(lambda: lzma.compress(data, preset=6))
+        _lzback, lz_dec_ms = best_ms_out(lambda: lzma.decompress(lz))
         # CI-safe margins; measured on reference VM v5 decode-fast
         # encode and decode both beat lzma6 at 64 KB+, v4 decode
         # ~0.7x lzma6 speed (BENCHMARKS.md).
-        self.assertLessEqual(enc5_ms, 1.5 * lz_enc_ms,
+        self.assertLessEqual(enc5_ms, slack(1.5) * lz_enc_ms,
                              f"v5 encode {enc5_ms:.1f}ms vs lzma6 "
                              f"{lz_enc_ms:.1f}ms")
-        self.assertLessEqual(dec5_ms, 1.5 * lz_dec_ms,
+        self.assertLessEqual(dec5_ms, slack(1.5) * lz_dec_ms,
                              f"v5 decode {dec5_ms:.1f}ms vs lzma6 "
                              f"{lz_dec_ms:.1f}ms")
-        self.assertLessEqual(dec4_ms, 2.5 * lz_dec_ms,
+        self.assertLessEqual(dec4_ms, slack(2.5) * lz_dec_ms,
                              f"v4 decode {dec4_ms:.1f}ms vs lzma6 "
                              f"{lz_dec_ms:.1f}ms")
 

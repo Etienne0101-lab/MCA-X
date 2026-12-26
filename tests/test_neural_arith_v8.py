@@ -10,6 +10,11 @@ import glob
 import random
 import unittest
 
+try:
+    from tests._ci_timing import best_ms, best_ms_out, floor, slack
+except ImportError:  # discover -s tests (top-level modules)
+    from _ci_timing import best_ms, best_ms_out, floor, slack
+
 from mca_x.mxmf import codecs, neural_arith8
 from mca_x.util import ValidationError
 
@@ -154,31 +159,19 @@ class NeuralArithV8Tests(unittest.TestCase):
         if not neural_arith8.native_status()["available"]:
             self.skipTest("native accelerator not built")
         import lzma
-        import statistics
-        import time
         data = DOCS[:65536]
         if len(data) < 65536:
             self.skipTest("docs corpus too small")
 
-        def median_ms(fn, reps=5):
-            fn()
-            ts = []
-            out = None
-            for _ in range(reps):
-                t0 = time.perf_counter()
-                out = fn()
-                ts.append((time.perf_counter() - t0) * 1000)
-            return out, statistics.median(ts)
-
-        enc, enc_ms = median_ms(
+        enc, enc_ms = best_ms_out(
             lambda: neural_arith8.encode_v8(data)[0])
-        lz, lz_ms = median_ms(lambda: lzma.compress(data, preset=6))
-        _, dec_ms = median_ms(lambda: neural_arith8.decode_v8(enc))
-        _, lz_dec_ms = median_ms(lambda: lzma.decompress(lz))
+        lz, lz_ms = best_ms_out(lambda: lzma.compress(data, preset=6))
+        _, dec_ms = best_ms_out(lambda: neural_arith8.decode_v8(enc))
+        _, lz_dec_ms = best_ms_out(lambda: lzma.decompress(lz))
         self.assertEqual(neural_arith8.decode_v8(enc), data)
-        self.assertLess(enc_ms * 1.5, lz_ms,
+        self.assertLess(enc_ms * floor(1.5), lz_ms,
                         "encode superiority floor 1.5x vs lzma6")
-        self.assertLess(dec_ms, lz_dec_ms,
+        self.assertLess(dec_ms, slack(1.0) * lz_dec_ms,
                         "decode parity floor vs lzma6 at 64 KB")
         self.assertGreater(len(data) / len(enc),
                            0.95 * len(data) / len(lz),

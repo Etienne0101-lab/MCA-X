@@ -7,9 +7,12 @@ import glob
 import lzma
 import os
 import random
-import statistics
-import time
 import unittest
+
+try:
+    from tests._ci_timing import best_ms, best_ms_out, floor, slack
+except ImportError:  # discover -s tests (top-level modules)
+    from _ci_timing import best_ms, best_ms_out, floor, slack
 
 from mca_x.mxmf import (codecs, neural_arith, neural_arith2,
                         neural_arith3, neural_arith4, neural_arith6)
@@ -122,28 +125,18 @@ class NeuralArithV6Tests(unittest.TestCase):
         if len(data) < 65536:
             self.skipTest("docs corpus too small")
 
-        def median_ms(fn, reps=5):
-            fn()
-            ts = []
-            out = None
-            for _ in range(reps):
-                t0 = time.perf_counter()
-                out = fn()
-                ts.append((time.perf_counter() - t0) * 1000)
-            return out, statistics.median(ts)
-
-        comp, enc_ms = median_ms(
+        comp, enc_ms = best_ms_out(
             lambda: neural_arith6.encode_v6(data)[0])
-        _, dec_ms = median_ms(lambda: neural_arith6.decode_v6(comp))
+        _, dec_ms = best_ms_out(lambda: neural_arith6.decode_v6(comp))
         lz = lzma.compress(data, preset=6)
-        _, lz_enc_ms = median_ms(lambda: lzma.compress(data, preset=6))
-        _, lz_dec_ms = median_ms(lambda: lzma.decompress(lz))
+        _, lz_enc_ms = best_ms_out(lambda: lzma.compress(data, preset=6))
+        _, lz_dec_ms = best_ms_out(lambda: lzma.decompress(lz))
         # CI-safe margins around measured v0.8.0 values (ratio
         # within ~2% of lzma6, encode near parity, decode below):
         self.assertGreaterEqual(len(data) / len(comp),
                                 0.95 * len(data) / len(lz))
-        self.assertLessEqual(enc_ms, 1.6 * lz_enc_ms)
-        self.assertLessEqual(dec_ms, 2.0 * lz_dec_ms)
+        self.assertLessEqual(enc_ms, slack(1.6) * lz_enc_ms)
+        self.assertLessEqual(dec_ms, slack(2.0) * lz_dec_ms)
 
 
 if __name__ == "__main__":

@@ -7,9 +7,12 @@ import glob
 import lzma
 import os
 import random
-import statistics
-import time
 import unittest
+
+try:
+    from tests._ci_timing import best_ms, best_ms_out, floor, slack
+except ImportError:  # discover -s tests (top-level modules)
+    from _ci_timing import best_ms, best_ms_out, floor, slack
 
 from mca_x.mxmf import codecs, neural_arith, neural_arith2, neural_arith3
 from mca_x.util import ValidationError
@@ -137,26 +140,17 @@ class NeuralArithV3Tests(unittest.TestCase):
         if len(data) < 65536:
             self.skipTest("docs corpus too small")
 
-        def median_ms(fn, repeats=5):
-            fn()
-            ts = []
-            for _ in range(repeats):
-                t0 = time.perf_counter()
-                out = fn()
-                ts.append((time.perf_counter() - t0) * 1000)
-            return out, statistics.median(ts)
-
-        fast, fast_ms = median_ms(
+        fast, fast_ms = best_ms_out(
             lambda: neural_arith3.encode_v3(data, mode="fast")[0])
-        optimal, _opt_ms = median_ms(
+        optimal, _opt_ms = best_ms_out(
             lambda: neural_arith3.encode_v3(data, mode="optimal")[0],
-            repeats=3)
-        lz, lzma_ms = median_ms(lambda: lzma.compress(data, preset=6))
+            reps=5)
+        lz, lzma_ms = best_ms_out(lambda: lzma.compress(data, preset=6))
         # CI-safe margins (shared runners noisy); measured on the
         # reference VM fast <=1.0x lzma6 encode at 64 KB+ and
         # optimal ratio >= lzma6 (BENCHMARKS.md).
         self.assertLessEqual(
-            fast_ms, 1.5 * lzma_ms,
+            fast_ms, slack(1.5) * lzma_ms,
             f"neural-arith v3 fast encode {fast_ms:.1f}ms vs lzma6 "
             f"{lzma_ms:.1f}ms")
         self.assertLessEqual(

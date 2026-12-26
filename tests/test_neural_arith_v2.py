@@ -5,9 +5,12 @@ measured ratios are reported in BENCHMARKS.md)."""
 import lzma
 import os
 import random
-import statistics
-import time
 import unittest
+
+try:
+    from tests._ci_timing import best_ms, best_ms_out, floor, slack
+except ImportError:  # discover -s tests (top-level modules)
+    from _ci_timing import best_ms, best_ms_out, floor, slack
 
 from mca_x.mxmf import codecs, neural_arith, neural_arith2
 from mca_x.util import ValidationError
@@ -92,20 +95,12 @@ class NeuralArithV2Tests(unittest.TestCase):
         if len(data) < 65536:
             self.skipTest("docs corpus too small")
 
-        def median_ms(fn, repeats=5):
-            fn()
-            ts = []
-            for _ in range(repeats):
-                t0 = time.perf_counter(); fn()
-                ts.append((time.perf_counter() - t0) * 1000)
-            return statistics.median(ts)
-
-        neural_ms = median_ms(lambda: neural_arith2.encode_v2(data))
-        lzma_ms = median_ms(lambda: lzma.compress(data, preset=6))
+        neural_ms = best_ms(lambda: neural_arith2.encode_v2(data))
+        lzma_ms = best_ms(lambda: lzma.compress(data, preset=6))
         # CI-safe margin (shared runners are noisy); measured parity
         # on the reference VM is <=1.0x at 64KB+ (BENCHMARKS.md).
         self.assertLessEqual(
-            neural_ms, 1.5 * lzma_ms,
+            neural_ms, slack(1.5) * lzma_ms,
             f"neural-arith v2 encode {neural_ms:.1f}ms vs lzma6 "
             f"{lzma_ms:.1f}ms (ratio {neural_ms / lzma_ms:.2f}x)")
 
