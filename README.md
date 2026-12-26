@@ -16,6 +16,13 @@ fixed (0.81 -> 4.82 MB/s), deploy --dry-run preflight, exact
 STEPHEN-ONLY runbook in docs/DEPLOYMENT.md. Next codec round
 continues later; deployment needs only CI paste + host/domain/keys.
 
+**Release v0.16.0 — MCA-X x PAW integration + cognitive A/B
+benchmark.** PawAdapter + REST clients attach MCA-X to PAW
+(Pocket AI Workstation) training/generation: epistemic-gated
+curriculum corpus for TrainLab, evidence-grounded generation,
+vanilla-vs-MCA-X benchmark harness (training/performance/
+generation, paired CIs). Docs: docs/PAW_INTEGRATION.md.
+
 **Release v0.15.0 — neural-arith v11: fused-ctx BWT decode
 lever + peak preservation.** Fused (zero-run, literal) tokens
 with finer classes (run exact <=15, literal exact <=31),

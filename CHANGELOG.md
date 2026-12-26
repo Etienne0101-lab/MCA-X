@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.16.0 — MCA-X x PAW integration + cognitive A/B benchmark (2026-12-26)
+- Stephen commission: integrate with PAW (Pocket AI Workstation,
+  Etienne0101-lab/PAW) for training models using this architecture,
+  plus benchmark capacity vs vanilla models. PAW audited from repo:
+  Kotlin Android, llama.cpp GGUF, TrainLab norms/F32 AdamW, hashing
+  Knowledge RAG, 12-domain AEI curriculum, gated auto-improve,
+  localhost OpenAI API. No PAW push; PAW-side Kotlin snippet prepared.
+- mca_x/paw/: PawAdapter embedded mode (curriculum/QA ingest with
+  epistemic+provenance metadata, evidence context bundles, grounded
+  generation with unsupported-conclusion guard, gated TrainLab corpus
+  + ChatML SFT export, training-run recording), McaXClient +
+  PawModelClient REST clients (env keys only, no Gemma).
+- Training-data gate: VERIFIED/OBSERVED + provenance train by
+  default; hypothetical/contradicted/unknown/expired/unsourced/
+  duplicate excluded and counted.
+- mca_x/benchmarks/cognitive_ab.py: vanilla vs MCA-X A/B, same
+  model/data/budget, deterministic seeds, paired bootstrap CIs;
+  training (loss curve/perplexity/tokens-to-threshold/wall/memory),
+  performance (accuracy/multi-hop/unsupported/citation/abstention),
+  generation (latency/tokens/groundedness). Local n-gram trainer +
+  synthetic dataset = labelled mechanism proof; trainer_fn/model_fn
+  plug in PAW TrainLab/QLoRA + on-device model for real claims.
+- Mechanism run: gated corpus 6/36 kept, 315 vs 2049 training
+  tokens, held-out loss 1.465 vs 1.552, unsupported 0.000 vs 0.667,
+  citation 0.778 vs 0.000, accuracy equal (extractive).
+- docs/PAW_INTEGRATION.md. Additive only; peak preservation --
+  codec/server paths untouched.
+
 ## 0.15.0 — Fused-ctx BWT v11 decode lever + peak preservation (2026-12-26)
 - Stephen directives: parallel inverse-MTF keeping ctx ratio;
   peak performance maintained/restored throughout (no metric
