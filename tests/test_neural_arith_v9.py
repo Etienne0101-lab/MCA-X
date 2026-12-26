@@ -56,6 +56,8 @@ class FusedTokenTests(unittest.TestCase):
             v9.decode_v9(bytes(bad), force_reference=True)
 
     def test_parallel_equals_serial_without_inheritance(self):
+        if not v9.native_status().get("available"):
+            self.skipTest("native accelerator not built (multi-MB reference encode is minutes-scale; parallel framing covered in native-parity job)")
         data = CORPUS * 30  # > 1 MiB, multiple blocks
         if len(data) <= 1048576:
             self.skipTest("corpus too small for multi-block")

@@ -53,6 +53,10 @@ class Codec:
     compatibility = "stable"
 
     def available(self): return True
+    def available_explicit(self):
+        """Explicit user request: may use slower reference paths
+        that profile defaults must not silently select."""
+        return self.available()
     def encode(self, data: bytes, params=None): return data, {}
     def decode(self, data: bytes, params=None): return data
     def describe(self):
@@ -398,6 +402,11 @@ class NeuralArith(Codec):
             return neural_arith9.native_status()["available"]
         except Exception:
             return False
+    def available_explicit(self):
+        # Explicit request honoured via bit-exact pure-Python
+        # reference when native accelerator absent (slow, exact);
+        # profile defaults still require native (available()).
+        return True
     MODES = ("unified", "bwt", "lzp-bwt", "lz", "dict",
              "unified-v8", "bwt-v8", "lzp-bwt-v8", "lz-v8",
              "unified-v7", "bwt-v7", "lz-v7", "unified-v6",
@@ -609,7 +618,7 @@ def select_codec(data_type: str = "bytes", fidelity: str = "exact",
                 f"policy: lossy codec '{requested}' forbidden for "
                 "exact-fidelity object (canonical originals are never "
                 "replaced by lossy derivatives)")
-        if not codec.available():
+        if not codec.available_explicit():
             raise CodecUnavailable(f"codec '{requested}' unavailable in this "
                                    "environment (see registry report)")
         return codec

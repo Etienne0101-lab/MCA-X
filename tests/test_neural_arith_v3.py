@@ -93,6 +93,8 @@ class NeuralArithV3Tests(unittest.TestCase):
             neural_arith3.encode_v3(b"x", mode="bogus")
 
     def test_parallel_equals_serial(self):
+        if not neural_arith3.native_status()["available"]:
+            self.skipTest("native accelerator not built (1.5 MB optimal reference encode >10 min; parallel framing covered in native-parity job)")
         data = (DOCS * (1500000 // max(1, len(DOCS)) + 1))[:1500000]
         for mode in ("fast", "optimal"):
             serial, ps = neural_arith3.encode_v3(data, mode=mode)

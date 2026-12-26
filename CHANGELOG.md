@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.2 — Zero-dependency CI test fix (2026-12-26)
+- Root cause of CI test-job failure (run 51986496830, reproduced
+  locally without native accelerator): (1) stale version assertion
+  (0.12.0 vs 0.12.1) — now asserts mca_x.__version__; (2) explicit
+  neural-arith request via fabric refused without native —
+  explicit requests now honoured via bit-exact pure-Python
+  reference (available_explicit), profile defaults still require
+  native with honest fallback; (3) 1.5 MB parallel=serial tests
+  (v2/v3/v4-v5/v9) lacked the native-skip guard v6-v8 already had
+  — reference optimal encode of 1.5 MB takes >10 min and stalled
+  the zero-dependency job; parallel framing remains covered in
+  the native-parity job. Correctness assertions unchanged.
+
 ## 0.12.1 — CI timing robustness (2026-12-26)
 - Native-parity timing assertions (v2/v3/v4-v5/v6/v7/v8 vs lzma6)
   made CI-robust after a shared-runner failure (run 51984653906;
