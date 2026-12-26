@@ -111,7 +111,8 @@ def _bm25_cached(store, tenant, active, query, records, docs):
         scores.append(score)
     return scores
 
-def plan_query(query: str, domains: list[dict], budget: dict | None = None) -> dict:
+def plan_query(query: str, domains: list[dict], budget: dict | None = None,
+               routing_gate=None, candidate_limit=300) -> dict:
     budget = budget or {}
     classified = classify_domains(query, domains)
     active = [c for c in classified if c["confidence"] >= 0.15] or classified[:1]
@@ -121,6 +122,18 @@ def plan_query(query: str, domains: list[dict], budget: dict | None = None) -> d
     if intent_domain in known and intent_domain not in [c["domain_id"] for c in active]:
         active.append({"domain_id": intent_domain, "score": 0.0, "confidence": 0.0,
                        "matched_keywords": [], "activated_by_intent": intent})
+    router_label = "deterministic"
+    if routing_gate is not None and getattr(routing_gate, "enabled", False):
+        learned = routing_gate.predict(query, domains)
+        known_ids = {d["domain_id"] for d in domains}
+        if learned["domain_id"] in known_ids:
+            # learned top domain leads; deterministic activations follow
+            active = [{"domain_id": learned["domain_id"], "score": 0.0,
+                       "confidence": learned.get("confidence", 0.0),
+                       "matched_keywords": [],
+                       "activated_by": "learned_routing_gate"}] + [
+                c for c in active if c["domain_id"] != learned["domain_id"]]
+            router_label = "learned centroid (gate-approved on held-out data)"
     return {
         "query": query, "intent": intent,
         "domain_classification": classified,
@@ -134,7 +147,7 @@ def plan_query(query: str, domains: list[dict], budget: dict | None = None) -> d
                    "max_hypergraph_depth": int(budget.get("max_hypergraph_depth", 2)),
                    "max_records_scanned": int(budget.get("max_records_scanned", 10000))},
         "embedding_space": emb.route_embedding(query),
-        "router": "deterministic (learned routing is experimental, off by default)",
+        "router": router_label,
     }
 
 def estimate_tokens(text: str) -> int:
@@ -229,7 +242,8 @@ def search(store, query: str, tenant="default", top_k=8, domain_ids=None,
            as_of=None, epistemic_statuses=None, expand_hypergraph=True,
            max_context_tokens=2000, gated=True, rerank=None,
            compact_context=None, epistemic_temporal_filter=None,
-           include_contradicted=False, reference_date=None) -> dict:
+           include_contradicted=False, reference_date=None,
+           routing_gate=None, candidate_limit=300) -> dict:
     """Hybrid retrieval with structured reranking.
 
     Defaults: MCA-X path (gated + rerank + graph expansion + compact cited
@@ -245,7 +259,7 @@ def search(store, query: str, tenant="default", top_k=8, domain_ids=None,
     historical = any(c in query.lower() for c in _HISTORICAL_CUES)
     trace_id = new_id("trace_")
     domains = store.list_domains(tenant)
-    plan = plan_query(query, domains, {"top_k": top_k, "max_context_tokens": max_context_tokens})
+    plan = plan_query(query, domains, {"top_k": top_k, "max_context_tokens": max_context_tokens}, routing_gate=routing_gate)
     active = domain_ids or (plan["activated_domains"] if gated else None)
     domain_conf = {c["domain_id"]: c["confidence"] for c in plan["domain_classification"]}
     if gated and domain_ids is None and active and \
@@ -335,12 +349,12 @@ def search(store, query: str, tenant="default", top_k=8, domain_ids=None,
     # for the strongest preliminary (keyword+semantic) candidates. Graph
     # expansion below can still admit multi-hop records from the full set.
     order = list(range(len(filtered)))
-    if rerank and len(filtered) > 300:
+    if rerank and candidate_limit and len(filtered) > candidate_limit:
         max_kw0 = max(keyword) if keyword else 0.0
         prelim = [(0.55 * (keyword[i] / max_kw0 if max_kw0 else 0.0)
                    + 0.25 * semantic[i], i) for i in order]
         prelim.sort(reverse=True)
-        order = [i for _score, i in prelim[:300]]
+        order = [i for _score, i in prelim[:candidate_limit]]
     candidates = {}
     for i in order:
         r = filtered[i]

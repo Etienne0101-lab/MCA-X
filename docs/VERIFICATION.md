@@ -1,6 +1,6 @@
 # Verification & Honest Limits
 
-## What is proven (155 automated tests; 152 run locally, 3 Postgres CI-gated)
+## What is proven (182 automated tests; 176 run locally, 6 Postgres-gated)
 `python3 -m unittest discover -s tests` — domains/validators (math,
 software, physics units, legal, causal, verified-requires-provenance),
 memory (six dimensions, pre-commit rejection, versioning, tenant
@@ -18,7 +18,8 @@ intersection (shared entities, source preservation), inference (Gemma
 exclusion, default model order, labelled extractive fallback),
 orchestrator (evidence, INFERRED-only memory update, injection fencing),
 HDC (bind self-inverse, role-filler retrieval, capacity/noise report),
-learned routing (vs baseline, off by default), benchmark smoke, edge
+learned routing (evaluation gate enables only on held-out margin,
+auto-disables on regression, consent-gated collection), benchmark smoke, edge
 offline recall/sync degradation, hardware detection, full API end-to-end
 on an ephemeral port (all endpoint groups, 422 on invalid records), and
 auth (key required, RBAC, tenant scoping).
@@ -33,7 +34,7 @@ Synthetic mechanism suites: v3 metadata vectors vs plain dense (P@5
 0.000) and v2 vs flattened-chunk RAG (P@5 0.400 vs 0.200, multi-hop
 1.000 vs 0.000, unsupported 0.000 vs 0.667) with ablations; v1 smoke
 ties and is regression only. See docs/BENCHMARKS.md.
-MXMF (v0.4.0, 28 tests): lossless codec round-trips byte-exact,
+MXMF (28 tests) + v0.5.0 build-out (24 tests + 3 new Postgres tests): lossless codec round-trips byte-exact,
 exact-fidelity lossy refusal, structured-json columnar exactness, fuzz
 corruption, property-style random objects, ACMM important-old-stays-hot,
 selective retrieval segment-read counters, tenant-isolated dedup,
@@ -42,21 +43,33 @@ corrupted-segment detection, interrupted-migration safety, rollback
 with records intact, encryption fail-closed, predictive budget +
 auto-disable, vector quality gates, KV cache exact/compressed/eviction,
 model-artifact dedup/delta/rollback byte-exact, MXMF API + Prometheus.
+v0.5.0: neural arithmetic coding exact round-trips (empty/1-byte/
+repetitive/random/real-doc), corruption/truncation/pinned-param refusal,
+input cap, never profile-selected; KVTC PCA/bit-allocation invariants,
+attention-error ordering by profile, session-cache kvtc + exact
+fallback + eviction; routing gate both directions; HDC persistence +
+unbind on SQLite and Postgres; tensor supported status; vector-search
+top-k identical to brute force with bounded envelope materialization;
+manifest SQL filter parity incl. LIKE-escape; Postgres fabric parity
+(put/get/tier/search/consolidate/metrics/artifacts/rollback+re-init)
+verified locally against real PostgreSQL 16.2 (pgserver) and re-proven
+in CI against pgvector/pg16.
 Model independence is test-proven: identical evidence bundle/context
 through extractive and stub OpenAI-compatible adapters, memory
 unchanged.
 
 ## Honest limits
-- **Deployable, not production-certified.** v0.3.0 ships fail-closed
-  auth, hardening, ingestion, provider adapters, streaming, a
-  Postgres+pgvector backend and a one-command Docker+Caddy deployment.
-  Proven locally: everything except the Docker image build/run and the
-  Postgres backend, which are proven in CI (this dev VM has no
-  docker/psql) once the updated `ci/mca-x-ci.yml` is pasted into
-  `.github/workflows/`. Hosting, domain/TLS and provider keys are the
-  operator's. Still true:
-  backup/restore drills, load testing, and security review. Do not claim
-  production readiness beyond what tests prove.
+- **Deployable, not production-certified.** Fail-closed auth, hardening,
+  ingestion, provider adapters, streaming, Postgres+pgvector backend
+  (incl. MXMF fabric), production-extras Docker image and one-command
+  Docker+Caddy deployment. Postgres paths are proven locally against
+  real PostgreSQL 16.2; Docker image build/run, GPU compose rendering
+  and the Android APK compile are proven in CI once the updated
+  `ci/mca-x-ci.yml` is pasted into `.github/workflows/` (this dev VM
+  has no docker/Android SDK). Hosting, domain/TLS, provider keys and
+  GPU hardware are the operator's. Still true: backup/restore drills
+  beyond the CI pg_dump check, load testing, and security review. Do
+  not claim production readiness beyond what tests prove.
 - Synthetic benchmarks (v1/v2/v3) demonstrate mechanism effects, not
   real-world effect sizes. The real-corpus SciFact run is the headline;
   it uses hashing (lexical) embeddings for both systems — trained
@@ -67,11 +80,19 @@ unchanged.
 - Hashing embeddings are lexical, not trained semantic embeddings; swap in
   a real embedding model behind the same versioned-space metadata.
 - Domain classification is deterministic keyword scoring — transparent and
-  testable, but brittle outside its vocabulary. Learned routing is
-  experimental and off by default.
-- Tensor memory, HDC/VSA, and learned routing are experimental and
-  flag-isolated; compression/approximation error is measured, never
-  assumed away. HDC is not lossless or unlimited-capacity.
+  testable, but brittle outside its vocabulary. Learned routing takes
+  over only when the gate proves a held-out margin over deterministic
+  (default margin 0.05, ≥20 consented examples); it auto-disables on
+  regression. With no consented examples, deterministic routing runs.
+- Tensor memory and HDC/VSA are supported (config flags MCA_X_TENSORS /
+  MCA_X_HDC, default on); compression/approximation error is measured,
+  never assumed away. HDC is not lossless or unlimited-capacity.
+- Neural arithmetic coding is experimental-archival by design: exact
+  and ratio-competitive, ~700× slower than lzma; explicit request only.
+- KVTC algorithm components run locally; compressing a live model's
+  internal KV requires a local runtime exposing KV state (operator
+  hardware). Attention-error numbers are on doc-embedding matrices,
+  not a trained model's KV.
 - The extractive fallback is not an LLM and says so in every answer.
   Real generation requires a configured provider (env keys) or a local
   llama.cpp server. SSE streaming is implemented (fallback + provider
@@ -80,10 +101,14 @@ unchanged.
   writers/validators, not magically verified. Generated statements are
   never auto-VERIFIED.
 - Legal-domain content is information with provenance, not legal advice.
-- Android edge is a client module + documented path, not a shipped APK;
-  no on-device model is bundled. Full DB/tensor stack stays on the backend.
-- GPU profile is a labelled stub (bring your own inference image); no
-  custom kernels ship. Profile before optimizing.
+- Android edge is a real framework-only Kotlin app source (`android/`)
+  plus the Python edge client; the debug APK compiles in CI after the
+  workflow paste — no on-device proof is claimed until it runs on the
+  S24 FE. No on-device model is bundled.
+- GPU profile is a real Compose profile (Ollama + NVIDIA reservation +
+  healthchecks + app wiring); CI validates rendering. GPU execution
+  requires the operator's NVIDIA host + Container Toolkit. No custom
+  kernels ship.
 - Encryption at rest relies on host/volume encryption; TLS terminates at
   the reverse proxy. API keys are hashed in memory; rotate via env.
 
@@ -95,4 +120,13 @@ unchanged.
   not a capacity benchmark; >~100k records/tenant is unbenchmarked.
 - Candidate prefilter: above 300 filtered records, full rerank applies
   to the top 300 by preliminary keyword+semantic score (graph expansion
-  still scans all). Documented behaviour, measured on SciFact.
+  still scans all). Measured top-8 overlap vs no-prefilter brute force:
+  0.875 on the 3,000-record scale corpus. Vector search itself is exact
+  (bounded materialization, brute-force-identical top-k, tested).
+- Sweep (v0.5.0): every stub/unavailable/experimental/TODO hit in the
+  tree was built out, removed, or reclassified. Remaining legitimate
+  labels: optional-extra codecs report unavailable on bare-metal
+  (production image installs them; CI asserts), neural-arith
+  experimental-archival (by design), GRPO/STE/Gumbel documented
+  research directions (no code, none implied), Mamba/SSM + TileDB
+  evaluated-and-deferred in DEPENDENCY_AUDIT.md, test transport doubles.

@@ -23,7 +23,9 @@ services:
       MCA_X_EMBEDDING_API_KEY: ${MCA_X_EMBEDDING_API_KEY:-}
       MCA_X_EMBEDDING_MODEL: ${MCA_X_EMBEDDING_MODEL:-}
       MCA_X_EMBEDDING_DIM: ${MCA_X_EMBEDDING_DIM:-}
-      MCA_X_EXPERIMENTAL_TENSORS: ${MCA_X_EXPERIMENTAL_TENSORS:-1}
+      MCA_X_TENSORS: ${MCA_X_TENSORS:-1}
+      MCA_X_HDC: ${MCA_X_HDC:-1}
+      MCA_X_LEARNED_ROUTING: ${MCA_X_LEARNED_ROUTING:-auto}
     depends_on:
       postgres:
         condition: service_healthy
@@ -81,18 +83,12 @@ services:
       driver: json-file
       options: {max-size: "10m", max-file: "5"}
 
-  inference-gpu:
-    # Optional, clearly labelled: your own llama.cpp / vLLM server image.
-    # MCA-X ships no GPU kernels. Point LLAMACPP_BASE_URL at it.
-    image: ${GPU_INFERENCE_IMAGE:-ghcr.io/ggml-org/llama.cpp:server}
-    profiles: ["gpu"]
-    command: ["--host", "0.0.0.0", "--port", "8080"]
-    deploy:
-      resources:
-        reservations:
-          devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]
-    restart: "no"
-
+  # GPU inference lives in docker-compose.gpu.yml (real profile, v0.5.0):
+  #   docker compose -f docker-compose.yml -f docker-compose.gpu.yml \
+  #     --profile gpu up -d
+  # Requires an NVIDIA GPU + driver + NVIDIA Container Toolkit on the host
+  # (docs/DEPLOYMENT.md). GPU execution is a host capability, not shipped
+  # code; CI validates that both compose files render.
 volumes:
   app-data:
   pg-data:

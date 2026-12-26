@@ -4,18 +4,18 @@
   quantization). Official TurboQuant (arXiv:2504.19874) has no official
   implementation; this is a research adapter, derivatives only, with
   measured recall@k quality gates that auto-disable failing profiles.
-- KV cache: MCA-X's gateway does not own a remote model's KV cache.
-  This is local session KV/activation cache-boundary infrastructure
-  (compressed float-array segments, eviction, exact fallback), labelled
-  as such — NOT KVTC (arXiv:2511.01815, PCA + DP bit allocation +
-  entropy coding, needs model-side calibration). KVTC adapter interface
-  is capability-detected and honestly unavailable here.
+- KV cache: KVTC algorithm components built out in mca_x.mxmf.kvtc
+  (PCA calibration + bit allocation + quantization + entropy coding,
+  attention-error measured) and integrated into the session KV cache
+  boundary below (mode="kvtc"). Live model-internal KV still requires
+  a local model runtime exposing KV state (host exception).
 - Model artifacts: ZipLLM-PRINCIPLE repository (chunk dedup + XOR-delta
   + lossless), labelled as such — not the ZipLLM system (tensor-level
   dedup over safetensors families; arXiv:2505.06252 per search, the
   2511.11561 id in the commission could not be verified).
-- Neural arithmetic coding: experimental interface + evaluation slot
-  only, disabled by default, no fake implementation.
+- Neural arithmetic coding: real implementation in
+  mca_x.mxmf.neural_arith (neural context mixing + exact range coder),
+  experimental-archival, explicit use only.
 """
 from __future__ import annotations
 import hashlib, json, math, struct, time, zlib
@@ -97,18 +97,27 @@ class VectorProfileGate:
 class SessionKVCache:
     """Local session KV/activation cache-boundary infrastructure.
 
-    Stores per-session float-array segments (keys/values per layer)
-    compressed via vector quantization (lossy, configurable) or zlib
-    (exact fallback), with byte-budget LRU eviction and metadata.
-    NOT KVTC: no PCA calibration, no RoPE handling, no model integration
-    — MCA-X does not own remote model KV state. The KVTC adapter below
-    is capability-detected and unavailable in this environment.
+    Modes:
+    - "kvtc": KVTC algorithm components (mca_x.mxmf.kvtc) — PCA basis
+      calibration per entry, greedy bit allocation, coefficient
+      quantization, entropy coding. Precision via profile.
+    - "quantize": per-row rotation quantization (v0.4.0 behaviour).
+    - exact=True: zlib float32, byte-exact fallback, always available.
+
+    Byte-budget LRU eviction across sessions. Live model-internal KV
+    requires a local runtime exposing KV state (host exception); this
+    cache is the boundary such a runtime plugs into.
     """
 
-    def __init__(self, budget_bytes=64 * 1024 * 1024, bits=4, exact=False):
+    def __init__(self, budget_bytes=64 * 1024 * 1024, bits=4, exact=False,
+                 mode="quantize", profile="balanced"):
+        if mode not in ("quantize", "kvtc"):
+            raise ValidationError("kv cache mode must be 'quantize' or 'kvtc'")
         self.budget = budget_bytes
         self.bits = bits
         self.exact = exact
+        self.mode = "exact" if exact else mode
+        self.profile = profile
         self._sessions = OrderedDict()  # session -> {layer: entry}
         self._bytes = 0
         self.evictions = 0
@@ -116,8 +125,18 @@ class SessionKVCache:
     def put(self, session_id, layer, keys, values):
         entry = {"layer": layer, "tokens": len(keys),
                  "dim": len(keys[0]) if keys else 0,
-                 "stored_at": now_iso(), "exact": self.exact}
+                 "stored_at": now_iso(), "exact": self.exact,
+                 "mode": self.mode, "profile": self.profile}
         raw = 0; stored = 0
+        if self.mode == "kvtc" and keys:
+            from . import kvtc as kvtc_mod
+            for name, rows in (("keys", keys), ("values", values)):
+                raw += len(rows) * len(rows[0]) * 4
+                blob = kvtc_mod.KVTCCompressor(self.profile).compress(rows)
+                entry[name] = blob
+                stored += blob["stored_bytes"]
+            entry["raw_bytes"] = raw; entry["stored_bytes"] = stored
+            return self._store_entry(session_id, layer, entry, raw, stored)
         for name, rows in (("keys", keys), ("values", values)):
             packed_rows = []
             for row in rows:
@@ -132,6 +151,9 @@ class SessionKVCache:
             stored += sum(len(p[0]) if isinstance(p, tuple) else len(p)
                           for p in packed_rows)
         entry["raw_bytes"] = raw; entry["stored_bytes"] = stored
+        return self._store_entry(session_id, layer, entry, raw, stored)
+
+    def _store_entry(self, session_id, layer, entry, raw, stored):
         sess = self._sessions.setdefault(session_id, {})
         if layer in sess:
             self._bytes -= sess[layer]["stored_bytes"]
@@ -142,7 +164,8 @@ class SessionKVCache:
             old_id, old = self._sessions.popitem(last=False)
             self._bytes -= sum(e["stored_bytes"] for e in old.values())
             self.evictions += 1
-        return {"session_id": session_id, "layer": layer,
+        return {"session_id": session_id, "layer": layer, "mode": self.mode,
+                "profile": self.profile,
                 "raw_bytes": raw, "stored_bytes": stored,
                 "ratio": round(raw / max(1, stored), 3)}
 
@@ -153,18 +176,24 @@ class SessionKVCache:
         self._sessions.move_to_end(session_id)
         entry = sess[layer]
         out = {}
-        for name in ("keys", "values"):
-            rows = []
-            for p in entry[name]:
-                if entry["exact"]:
-                    raw = zlib.decompress(p)
-                    rows.append(list(struct.unpack(f"<{len(raw)//4}f", raw)))
-                else:
-                    rows.append(dequantize_vector(p[0], p[1]))
-            out[name] = rows
-        out["metadata"] = {k: entry[k] for k in
+        if entry.get("mode") == "kvtc":
+            from . import kvtc as kvtc_mod
+            for name in ("keys", "values"):
+                out[name] = kvtc_mod.KVTCCompressor(
+                    entry.get("profile", "balanced")).decompress(entry[name])
+        else:
+            for name in ("keys", "values"):
+                rows = []
+                for p in entry[name]:
+                    if entry["exact"]:
+                        raw = zlib.decompress(p)
+                        rows.append(list(struct.unpack(f"<{len(raw)//4}f", raw)))
+                    else:
+                        rows.append(dequantize_vector(p[0], p[1]))
+                out[name] = rows
+        out["metadata"] = {k: entry.get(k) for k in
                            ("layer", "tokens", "dim", "stored_at", "exact",
-                            "raw_bytes", "stored_bytes")}
+                            "mode", "profile", "raw_bytes", "stored_bytes")}
         return out
 
     def stats(self):
@@ -174,17 +203,27 @@ class SessionKVCache:
                 "raw_bytes": raw,
                 "ratio": round(raw / max(1, self._bytes), 3),
                 "budget_bytes": self.budget, "evictions": self.evictions,
-                "label": "local KV cache-boundary infrastructure, not KVTC"}
+                "mode": self.mode, "profile": self.profile,
+                "label": "session KV cache boundary; mode='kvtc' runs the "
+                         "KVTC algorithm components (PCA + bit allocation "
+                         "+ quantization + entropy coding) locally"}
 
 
 def kvtc_status():
-    return {"technology": "KVTC (arXiv:2511.01815)", "status": "unavailable",
-            "reason": "no model-side KV access in MCA-X gateway; PCA "
-                      "calibration + RoPE handling + entropy coding require "
-                      "inference-engine integration (PyTorch/CUDA stack not "
-                      "present); community implementations exist but are "
-                      "not production-validated here",
-            "fallback": "SessionKVCache (labelled, measured)"}
+    return {"technology": "KVTC (arXiv:2511.01815)",
+            "status": "algorithm_components_implemented",
+            "implemented": ["per-head/channel PCA basis calibration",
+                            "greedy marginal-gain bit allocation",
+                            "coefficient quantization",
+                            "entropy coding of codes",
+                            "attention-output error measurement",
+                            "session cache integration with profiles + "
+                            "exact fallback"],
+            "host_exception": "compressing a live model's internal KV "
+                              "requires a local model runtime exposing KV "
+                              "state (llama.cpp/vLLM on operator hardware); "
+                              "SessionKVCache is that integration boundary",
+            "module": "mca_x.mxmf.kvtc"}
 
 
 # ---------------------------------------------------------- model artifacts
@@ -266,7 +305,7 @@ class ModelArtifactRepository:
             "version=?", (tenant, name, version)).fetchone()
         if not row:
             raise ValidationError(f"artifact {name}@{version} not found")
-        manifest = json.loads(row["manifest"])
+        manifest = row["manifest"] if isinstance(row["manifest"], list) else json.loads(row["manifest"])
         base_chunks = []
         if any(m["kind"] == "xor_delta" for m in manifest):
             base_chunks = self._chunks(
@@ -300,25 +339,34 @@ class ModelArtifactRepository:
 
 # ------------------------------------------------------ neural archival
 class NeuralArchiveEngine:
-    """Experimental interface only (MXMF-10). Disabled by default; no
-    fake implementation. Deterministic decoding would require pinned
-    model + tokenizer + preprocessing + numerics — none is bundled, so
-    encode/decode refuse rather than simulate."""
-    enabled = False
+    """Neural arithmetic coding (MXMF-10, built out in v0.5.0).
+
+    Real implementation in mca_x.mxmf.neural_arith: PAQ-style neural
+    context-mixing MLP + exact binary range coder, pure stdlib, pinned
+    seed/architecture/hyperparameters, SHA-256-verified exact lossless.
+    Experimental-archival: explicit use only, never a profile default,
+    never in the active pathway. Not an LLM compressor (LMCompress /
+    FineZip class) — measured ratio/speed vs lzma/zstd in BENCHMARKS.md.
+    """
+    enabled = True  # available on explicit request; never auto-selected
 
     def status(self):
-        return {"technology": "neural arithmetic coding (LMCompress/FineZip "
-                              "class)", "status": "experimental_unavailable",
-                "enabled": False,
-                "requirements": ["pinned model version", "pinned tokenizer",
-                                 "pinned preprocessing",
-                                 "deterministic numerics",
-                                 "lifecycle cost < zstd/lzma saving"],
-                "fallback": "lzma/zstd archival profiles (measured)"}
+        from . import neural_arith
+        return {"technology": "neural arithmetic coding (online neural "
+                              "context mixing + range coder)",
+                "status": "implemented_experimental_archival",
+                "enabled": True, "auto_selected": False,
+                "pinned": dict(neural_arith.PINNED),
+                "max_input_bytes": neural_arith.MAX_INPUT_BYTES,
+                "chunk_bytes": neural_arith.CHUNK_BYTES,
+                "exact_lossless": True,
+                "note": "small online model, not LLM-class; slow; "
+                        "lifecycle cost measured in BENCHMARKS.md"}
 
     def encode(self, data: bytes):
-        raise ValidationError("neural archival disabled: no pinned model/"
-                              "tokenizer bundled; use ARCHIVAL profile")
+        from . import neural_arith
+        return neural_arith.encode(data)
 
-    def decode(self, data: bytes):
-        raise ValidationError("neural archival decoder unavailable")
+    def decode(self, data: bytes, params=None):
+        from . import neural_arith
+        return neural_arith.decode(data, params)

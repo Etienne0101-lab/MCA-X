@@ -114,10 +114,11 @@ def plan(store, query: str, tenant="default", budget=None) -> dict:
 
 def query(store, question: str, tenant="default", model_id=None, top_k=8,
           max_context_tokens=2000, write_memory=False, output_schema=None,
-          actor="system") -> dict:
+          actor="system", routing_gate=None) -> dict:
     if not question or not question.strip(): raise ValidationError("query: required")
     result = retrieval.search(store, question, tenant=tenant, top_k=top_k,
-                              max_context_tokens=max_context_tokens)
+                              max_context_tokens=max_context_tokens,
+                              routing_gate=routing_gate)
     plan_obj = result["plan"]
     ix = None
     if len(plan_obj["activated_domains"]) >= 2:

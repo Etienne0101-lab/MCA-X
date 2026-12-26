@@ -314,8 +314,9 @@ class SpecializedTests(unittest.TestCase):
         self.assertTrue(all(abs(a - b) < 1e-6
                             for ra, rb in zip(got_exact, rows)
                             for a, b in zip(ra, rb)))
-        self.assertIn("not KVTC", kv.stats()["label"])
-        self.assertEqual(specialized.kvtc_status()["status"], "unavailable")
+        self.assertIn("KVTC algorithm", kv.stats()["label"])
+        self.assertEqual(specialized.kvtc_status()["status"],
+                         "algorithm_components_implemented")
 
     def test_kv_cache_eviction_budget(self):
         kv = specialized.SessionKVCache(budget_bytes=2000, bits=2)
@@ -339,11 +340,13 @@ class SpecializedTests(unittest.TestCase):
         self.assertEqual(repo.reconstruct("model-x", "v1"), base)
         self.assertIn("ZipLLM-principle", v1["label"])
 
-    def test_neural_archival_disabled_honest(self):
+    def test_neural_archival_built_out_exact(self):
         engine = specialized.NeuralArchiveEngine()
-        self.assertFalse(engine.enabled)
-        with self.assertRaises(ValidationError):
-            engine.encode(b"text")
+        self.assertTrue(engine.enabled)
+        self.assertFalse(engine.status()["auto_selected"])
+        data = b"neural arithmetic coding, exact lossless. " * 20
+        encoded, params = engine.encode(data)
+        self.assertEqual(engine.decode(encoded, params), data)
 
 
 class ApiIntegrationTests(unittest.TestCase):
@@ -369,7 +372,7 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertIn("by_codec", metrics)
         # existing API unchanged
         status, health = gw.handle("GET", "/api/v1/health", {}, {}, {})
-        self.assertEqual(health["version"], "0.4.0")
+        self.assertEqual(health["version"], "0.5.0")
         prom = gw.prometheus_metrics()
         self.assertIn("mca_x_mxmf_objects", prom)
 

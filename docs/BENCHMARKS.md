@@ -222,3 +222,68 @@ preservation × retrieval coverage / stored MB — a comparative metric
 across profiles, factors measured in [0,1]. KV cache boundary
 (2048×64 float arrays, 4-bit): ratio 8.0 —
 local cache-boundary infrastructure, explicitly not KVTC.
+
+
+## v0.5.0 build-out measurements (2026-12-25, dev VM, Python 3.12)
+
+Corpus now 15 docs / 86,325 bytes; records-JSON 32,988 bytes; 80
+embedding chunks. Reproduce: `python3 -m mca_x.mxmf.benchmark [--json]`.
+
+### Neural arithmetic coding vs classical (identical 8 KB real-doc sample)
+
+| Codec | Ratio | Encode ms | Decode ms | Exact |
+|---|---|---|---|---|
+| neural-arith | 2.072 | 2,320 | 2,529 | True |
+| bz2 | 2.087 | 1.6 | 0.5 | True |
+| lzma | 2.028 | 3.2 | 0.3 | True |
+| zlib | 2.006 | 0.3 | 0.04 | True |
+| zstd | 1.948 | 5.9 | 4.2 | True |
+
+Honest reading: the small online neural model beats lzma/zstd/zlib on
+ratio and nearly matches bz2, at roughly 700× lzma's encode cost.
+That is why it is experimental-archival and explicit-only: archival
+objects where ratio matters and latency does not. Input capped at
+256 KiB/object, chunked at 32 KiB, SHA-256 verified on decode.
+
+### KVTC algorithm components (doc-embedding K/V, dim 64, basis counted)
+
+Hashing embeddings are near-isotropic, so PCA gains are a floor, not a
+model-KV claim. Attention error = relative Frobenius error of
+softmax(QKᵀ/√d)V before vs after K/V compression (16 queries).
+
+| Tokens | Profile | Ratio | Attn rel. Frobenius | Mean output cosine | K RMSE |
+|---|---|---|---|---|---|
+| 128 | high | 1.417 | 0.0110 | 0.99994 | 0.0044 |
+| 128 | balanced | 1.558 | 0.0389 | 0.99928 | 0.0112 |
+| 128 | density | 1.637 | 0.1095 | 0.99471 | 0.0245 |
+| 128 | archival | 1.726 | 0.5383 | 0.90221 | 0.0678 |
+| 256 | high | 2.231 | 0.0166 | 0.99986 | 0.0031 |
+| 256 | balanced | 2.626 | 0.0543 | 0.99855 | 0.0130 |
+| 256 | density | 2.848 | 0.0975 | 0.99525 | 0.0286 |
+| 256 | archival | 3.162 | 0.4441 | 0.91433 | 0.0857 |
+
+Basis storage dominates at 128 tokens; ratio improves as tokens grow
+and the basis amortizes. Archival (2 bits/coefficient) attention error
+is large on isotropic vectors — labelled, not hidden.
+
+### Tensor / HDC (promoted, measured)
+
+Tensor 64×32 doc-embedding matrix: int8 RMSE 0.00094 at 8.0×;
+low-rank-8 RMSE 0.083 at 2.64×; low-rank-2 RMSE 0.113 at 10.56×.
+HDC dim 2048, 200 symbols: max pairwise |similarity| 0.084 (sample),
+10%-bit-noise cleanup recovers the symbol, bundle member similarity
+decays 1.0 (k=2) → 0.28 (k=32). Approximate by construction;
+authoritative records stay in the store.
+
+### Scale (3,000 records / 1,000 fabric objects, real doc chunks)
+
+| Path | p50 | Note |
+|---|---|---|
+| Manifest search (SQL indexed filters) | 1.96 ms | 20 hits, zero decompression |
+| Vector search (exact bounded materialization) | 164 ms | 3,000 scanned, 8 envelopes materialized; top-8 identical to brute force (tested) |
+| Retrieval (domain-gated + rerank) | 48.9 ms | candidate prefilter 300 |
+| Prefilter exactness | top-8 overlap 0.875 vs no-prefilter brute force | measured, not assumed exact |
+
+Vector search on SQLite is an exact O(n) scan with O(top_k) envelope
+materialization; Postgres uses pgvector HNSW. >~100k records/tenant
+remains unbenchmarked on SQLite — use the Postgres profile.

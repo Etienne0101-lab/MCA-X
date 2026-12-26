@@ -1,9 +1,11 @@
 FROM python:3.12-slim
-# Production image: zero-dependency core + Postgres/PDF extras.
+# Production image: zero-dependency core + production extras by default
+# (Postgres, PDF, OpenZL, zstd, Fernet encryption — real codecs/crypto in
+# the shipped profile; capability detection remains for bare-metal).
 # Local sentence-transformers is intentionally NOT baked in (large); use a
 # hosted/Ollama/llama.cpp/vLLM embedding endpoint, or build with
 # --build-arg INSTALL_EXTRAS=all on a host that can carry it.
-ARG INSTALL_EXTRAS=postgres,pdf
+ARG INSTALL_EXTRAS=production
 WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY mca_x/ ./mca_x/

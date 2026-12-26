@@ -1,4 +1,5 @@
-"""EXPERIMENTAL hyperdimensional computing / vector symbolic architecture.
+"""Hyperdimensional computing / vector symbolic architecture (supported
+auxiliary index; disable endpoints with MCA_X_HDC=0).
 
 Bipolar hypervectors with bind/bundle/role-filler composition and associative
 cleanup. Approximate by construction: fixed-dimensional symbolic memory is

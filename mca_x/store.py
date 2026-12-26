@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS records(
   version INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT, embedding TEXT,
   superseded_by TEXT);
 CREATE INDEX IF NOT EXISTS idx_records_domain ON records(tenant_id, domain_id, archived);
+CREATE INDEX IF NOT EXISTS idx_records_epistemic ON records(tenant_id, epistemic_status, archived);
+CREATE INDEX IF NOT EXISTS idx_records_temporal ON records(tenant_id, valid_from, valid_until);
 CREATE TABLE IF NOT EXISTS embeddings(
   record_id TEXT, tenant_id TEXT, space_id TEXT, geometry TEXT, model TEXT,
   space_version TEXT, dim INTEGER, vector TEXT, metadata TEXT, metadata_hash TEXT,
@@ -62,7 +64,12 @@ CREATE TABLE IF NOT EXISTS audit_log(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, tenant_id TEXT, actor TEXT,
   action TEXT, detail TEXT, trace_id TEXT);
 CREATE TABLE IF NOT EXISTS routing_examples(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT, query TEXT, domain_id TEXT, created_at TEXT);
+  id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT, query TEXT, domain_id TEXT, consent INTEGER DEFAULT 0, created_at TEXT);
+CREATE TABLE IF NOT EXISTS hdc_bindings(
+  binding_id TEXT PRIMARY KEY, tenant_id TEXT, record_id TEXT,
+  dim INTEGER, seed INTEGER, role_filler TEXT, vector TEXT,
+  metadata TEXT, metadata_hash TEXT, created_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_hdc_tenant ON hdc_bindings(tenant_id, record_id);
 CREATE TABLE IF NOT EXISTS retrieval_traces(
   trace_id TEXT PRIMARY KEY, tenant_id TEXT, query TEXT, trace TEXT, created_at TEXT);
 """
@@ -123,6 +130,7 @@ class Store:
         self._add_column("entities", "valid_from", "TEXT")
         self._add_column("entities", "valid_until", "TEXT")
         self._add_column("tensors", "metadata", "TEXT")
+        self._add_column("routing_examples", "consent", "INTEGER DEFAULT 0")
         self.backfill_embeddings()
 
     def backfill_embeddings(self) -> dict:
@@ -577,22 +585,48 @@ class Store:
             q += (" AND (valid_from IS NULL OR valid_from<=?) "
                   "AND (valid_until IS NULL OR valid_until>=?)")
             args += [reference, reference]
-        hits, stale_excluded = [], 0
-        for r in self.conn.execute(q, args).fetchall():
-            env = json.loads(r["metadata"])
-            if r["stale"] or not self._envelope_intact(r["metadata"]) \
-                    or env.get("content_hash") != r["content_hash"] \
-                    or env.get("record_version") != r["record_version"]:
-                stale_excluded += 1; continue
+        # Exact bounded materialization (v0.5.0 scale): score every
+        # SQL-filtered row (indexed columns), keep only (score, record_id)
+        # tuples, then parse/verify envelopes ONLY for winners, refilling
+        # past stale/tampered rows. Result is identical to brute force
+        # (parity-tested); envelope work is O(top_k + stale), not O(n).
+        geometry = (emb.SPACES.get(space_id) or {}).get("geometry")
+        scored, scanned, stale_total = [], 0, 0
+        for r in self.conn.execute(
+                q.replace("SELECT *", "SELECT record_id, vector, stale"),
+                args).fetchall():
+            scanned += 1
+            if r["stale"]:
+                stale_total += 1
+                scored.append((float("-inf"), r["record_id"], True))
+                continue
             vec = json.loads(r["vector"])
-            space = env.get("embedding_space") or qspace
             emb.check_compatible({**qspace, "dim": len(vector)},
-                                 {**space, "dim": len(vec)})
-            if space.get("geometry") == "poincare":
+                                 {**qspace, "dim": len(vec)})
+            if geometry == "poincare":
                 score = 1.0/(1.0 + emb.poincare_distance(vector, vec))
             else:
                 score = emb.cosine(vector, vec)
-            hits.append({"record_id": r["record_id"], "score": round(score, 6),
+            scored.append((score, r["record_id"], False))
+        scored.sort(key=lambda t: -t[0])
+        hits, stale_excluded, materialized = [], 0, 0
+        for score, record_id, stale in scored:
+            if len(hits) >= top_k:
+                break
+            if stale:
+                stale_excluded += 1; continue
+            r = self.conn.execute(
+                "SELECT * FROM embeddings WHERE record_id=? AND tenant_id=? "
+                "AND space_id=?", (record_id, tenant, space_id)).fetchone()
+            if r is None:
+                continue
+            materialized += 1
+            env = json.loads(r["metadata"])
+            if not self._envelope_intact(r["metadata"]) \
+                    or env.get("content_hash") != r["content_hash"] \
+                    or env.get("record_version") != r["record_version"]:
+                stale_excluded += 1; continue
+            hits.append({"record_id": record_id, "score": round(score, 6),
                          "space_id": space_id, "metadata_envelope": env,
                          "metadata_hash": r["metadata_hash"],
                          "citation": env_mod.citation(env),
@@ -600,9 +634,11 @@ class Store:
                          "domain_id": env["domain_id"],
                          "provenance": env["provenance"],
                          "temporal": env["temporal"]})
-        hits.sort(key=lambda h: -h["score"])
-        return {"space_id": space_id, "hits": hits[:top_k],
+        return {"space_id": space_id, "hits": hits,
                 "stale_excluded": stale_excluded,
+                "stale_in_filtered_set": stale_total,
+                "candidates_scanned": scanned,
+                "candidates_materialized": materialized,
                 "filters": {"domain_ids": domain_ids,
                             "epistemic_statuses": epistemic_statuses,
                             "as_of": as_of, "source_id": source_id,
@@ -919,7 +955,7 @@ class Store:
             cur = step[0] if step else None
         return {"found": True, "source": source_id, "target": target_id, "path": list(reversed(path))}
 
-    # ---------------- tensors (experimental) ----------------
+    # ---------------- tensors (supported) ----------------
     def store_tensor(self, payload: dict, tenant="default", actor="system"):
         data = payload.get("data")
         if data is None: raise ValidationError("data: required")
@@ -996,7 +1032,8 @@ class Store:
         t["reconstruction_rmse_vs_original"] = None  # original not retained for compressed reps; rmse in compression
         if slices: data = tensor_mod.slice_tensor(data, slices)
         t["data"] = data
-        t["experimental"] = True
+        t["experimental"] = False  # promoted v0.5.0; key kept for API compat
+        t["status"] = "supported"
         # envelope returns intact through quantization/low-rank/slicing
         meta = t.pop("metadata", None)
         if meta:
@@ -1004,11 +1041,69 @@ class Store:
             t["metadata_hash"] = t["metadata_envelope"].get("metadata_hash")
         return t
 
-    # ---------------- routing examples / traces / counts ----------------
-    def add_routing_example(self, query, domain_id, tenant="default"):
+
+    # ---------------- HDC bindings (supported, v0.5.0) ----------------
+    def store_hdc_binding(self, payload: dict, tenant="default", actor="system"):
+        from . import hdc as hdc_mod
+        role_filler = payload.get("role_filler") or {}
+        if not role_filler: raise ValidationError("role_filler: required")
+        dim = int(payload.get("dim", 2048)); seed = int(payload.get("seed", 42))
+        space = hdc_mod.HypervectorSpace(dim=dim, seed=seed)
+        record_id = payload.get("record_id")
+        if record_id:
+            rec = self.get_record(record_id, tenant)
+            env = rec["metadata_envelope"]
+        else:
+            env = env_mod.build_generic_envelope(
+                "hdc_binding", payload.get("binding_id") or "pending",
+                tenant_id=tenant, domain_id=payload.get("domain_id"),
+                epistemic_status=payload.get("epistemic_status", "UNKNOWN"),
+                provenance=payload.get("provenance") or {},
+                entity_ids=list(role_filler.values()),
+                content=canonical_json(role_filler))
+        binding = hdc_mod.encode_record_with_envelope(space, role_filler, env)
+        bid = payload.get("binding_id") or new_id("hdc_")
         with self._lock:
-            self.conn.execute("INSERT INTO routing_examples(tenant_id,query,domain_id,created_at) VALUES(?,?,?,?)",
-                              (tenant, query, domain_id, now_iso())); self.conn.commit()
+            self.conn.execute("INSERT OR REPLACE INTO hdc_bindings VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (bid, tenant, record_id, dim, seed, canonical_json(role_filler),
+                 canonical_json(binding["vector"]),
+                 canonical_json(binding["metadata_envelope"]),
+                 binding["metadata_hash"], now_iso()))
+            self._audit(tenant, actor, "hdc.store", {"binding_id": bid})
+            self.conn.commit()
+        return self.get_hdc_binding(bid, tenant)
+
+    def get_hdc_binding(self, binding_id, tenant="default"):
+        row = self.conn.execute(
+            "SELECT * FROM hdc_bindings WHERE binding_id=? AND tenant_id=?",
+            (binding_id, tenant)).fetchone()
+        if not row: raise NotFoundError(f"hdc binding '{binding_id}' not found")
+        b = dict(row)
+        b["role_filler"] = json.loads(b["role_filler"])
+        b["vector"] = json.loads(b["vector"])
+        b["metadata_envelope"] = json.loads(b.pop("metadata"))
+        b["status"] = "supported"
+        return b
+
+    def query_hdc(self, payload: dict, tenant="default"):
+        from . import hdc as hdc_mod
+        binding = self.get_hdc_binding(payload.get("binding_id", ""), tenant)
+        space = hdc_mod.HypervectorSpace(dim=binding["dim"], seed=binding["seed"])
+        candidates = payload.get("candidates") or list(binding["role_filler"].values())
+        role = payload.get("role")
+        if role:
+            result = hdc_mod.unbind_filler_with_envelope(
+                space, binding, role, candidates)
+        else:
+            result = hdc_mod.cleanup_with_envelope(space, binding, candidates)
+        result["binding_id"] = binding["binding_id"]
+        return result
+
+    # ---------------- routing examples / traces / counts ----------------
+    def add_routing_example(self, query, domain_id, tenant="default", consent=False):
+        with self._lock:
+            self.conn.execute("INSERT INTO routing_examples(tenant_id,query,domain_id,consent,created_at) VALUES(?,?,?,?,?)",
+                              (tenant, query, domain_id, 1 if consent else 0, now_iso())); self.conn.commit()
     def routing_examples(self, tenant="default"):
         return [dict(r) for r in self.conn.execute(
             "SELECT query, domain_id FROM routing_examples WHERE tenant_id=?", (tenant,)).fetchall()]

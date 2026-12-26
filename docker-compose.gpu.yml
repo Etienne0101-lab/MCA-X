@@ -1,0 +1,67 @@
+# MCA-X GPU inference profile (v0.5.0).
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml \
+#     --profile gpu up -d
+# Host prerequisites (operator/hardware, cannot ship in this repo):
+#   - NVIDIA GPU with a current driver (nvidia-smi works on the host)
+#   - NVIDIA Container Toolkit installed and configured for Docker
+#     (https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/)
+# Verify GPU visibility:  docker run --rm --gpus all nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi
+# MCA-X itself is CPU code; the GPU serves the local LLM + embeddings via
+# Ollama's OpenAI-compatible API. No Gemma models (policy): the pull list
+# below is operator-chosen; defaults are llama3.1:8b + nomic-embed-text.
+services:
+  inference-gpu:
+    image: ${OLLAMA_IMAGE:-ollama/ollama:0.9.6}
+    profiles: ["gpu"]
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      # Keep models resident; KV cache type is the runtime's own setting.
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-30m}
+    volumes:
+      - ollama-models:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
+    # Internal only: MCA-X reaches it on the compose network.
+
+  inference-gpu-init:
+    # One-shot model pull (idempotent; skips already-present models).
+    image: ${OLLAMA_IMAGE:-ollama/ollama:0.9.6}
+    profiles: ["gpu"]
+    environment:
+      OLLAMA_HOST: http://inference-gpu:11434
+      OLLAMA_CHAT_MODEL: ${OLLAMA_CHAT_MODEL:-llama3.1:8b}
+      OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-nomic-embed-text}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        ollama pull "$$OLLAMA_CHAT_MODEL" && ollama pull "$$OLLAMA_EMBED_MODEL" && ollama list
+    depends_on:
+      inference-gpu:
+        condition: service_healthy
+    restart: "no"
+
+  app:
+    environment:
+      # Wire MCA-X to the local GPU runtime (OpenAI-compatible).
+      MCA_X_LLM_BASE_URL: http://inference-gpu:11434/v1
+      MCA_X_EMBEDDING_BASE_URL: http://inference-gpu:11434/v1
+      MCA_X_EMBEDDING_MODEL: ${OLLAMA_EMBED_MODEL:-nomic-embed-text}
+      MCA_X_EMBEDDING_DIM: ${MCA_X_EMBEDDING_DIM:-768}
+    depends_on:
+      inference-gpu:
+        condition: service_healthy
+
+volumes:
+  ollama-models:

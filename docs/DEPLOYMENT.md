@@ -149,30 +149,54 @@ docs/BENCHMARKS.md for measured real-data numbers and licences.
 
 `ci/mca-x-ci.yml` must be copied to `.github/workflows/mca-x-ci.yml`
 (the push connector cannot write workflow files). It runs: unit tests
-(3.11/3.12) + benchmark + server smoke + fail-closed check; Docker
-build-and-run smoke; Postgres/pgvector service integration tests +
-pg_dump drill. Docker/Postgres proofs therefore run in CI; everything
-else is proven locally — see docs/VERIFICATION.md for the exact split.
+(3.11/3.12) + benchmarks + server smoke + fail-closed check; Docker
+build-and-run smoke with production-extras assertions and GPU compose
+rendering validation; Postgres/pgvector integration tests (incl. MXMF
+fabric parity) + pg_dump drill; Android debug APK build. Docker/APK
+proofs therefore run in CI; Postgres is also proven locally against
+real PostgreSQL 16.2 — see docs/VERIFICATION.md for the exact split.
 
-## MXMF Memory Fabric (v0.4.0)
+## GPU inference profile
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml \
+  --profile gpu up -d
+```
+
+Host prerequisites (operator/hardware): NVIDIA GPU with current driver
+(`nvidia-smi` works) and NVIDIA Container Toolkit configured for Docker.
+Verify: `docker run --rm --gpus all
+nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi`. The profile runs a
+pinned Ollama image with an NVIDIA device reservation, a one-shot
+model-pull init service (`OLLAMA_CHAT_MODEL`, default `llama3.1:8b`;
+`OLLAMA_EMBED_MODEL`, default `nomic-embed-text` — no Gemma, policy),
+healthchecks, and wires MCA-X to it via `MCA_X_LLM_BASE_URL` /
+`MCA_X_EMBEDDING_BASE_URL` (OpenAI-compatible). MCA-X itself is CPU
+code; the GPU serves local LLM + embeddings. CI validates that both
+compose files render; GPU execution needs your host.
+
+## MXMF Memory Fabric (v0.5.0)
 
 - Profile via `MXMF_PROFILE` (RESPONSIVENESS/BALANCED/DENSITY/
   LOW-POWER-EDGE/ARCHIVAL). Segments live beside the SQLite DB
   (`<db>.mxmf-segments/`) — include that directory in backups alongside
   the DB file; objects reference segments by id, both are required.
-- Optional codecs: `pip install 'mca-x[openzl]'` (format-aware,
+- Optional codecs: the production Docker image installs the
+  `production` extras (openzl, zstd, encryption, postgres, pdf) by
+  default. Bare-metal: `pip install 'mca-x[openzl]'` (format-aware,
   BSD), `pip install 'mca-x[zstd]'`. Absent codecs are reported
   unavailable and policy falls back honestly; historical objects keep
-  codec name+version+params.
+  codec name+version+params. Neural arithmetic coding is built in
+  (stdlib) but experimental-archival: explicit request only.
 - Encryption at rest: `pip install 'mca-x[encryption]'`,
   `MXMF_ENCRYPT=1`, `MXMF_ENCRYPTION_KEY=<Fernet key>` (env only,
   fail-closed). Losing the key loses encrypted segments — back it up
   in your secret manager, never in the repo.
-- Postgres profile: MXMF DDL is `database/postgres/003_mxmf.sql`; the
-  pg fabric backend is the next milestone — MXMF endpoints currently
-  require the SQLite/filesystem segment profile and error clearly
-  otherwise. Existing MCA-X APIs work on both profiles.
-- Rollback: drop `mxmf_*` tables (canonical records untouched);
-  segment files retained for forensics.
+- Postgres profile: MXMF fabric runs on Postgres with full parity
+  (segments as BYTEA rows; migrations 003+004 applied by the runner).
+  Same endpoints/CLI on both profiles.
+- Rollback: `MemoryFabric.rollback()` drops `mxmf_*` tables (canonical
+  records untouched); on Postgres it also clears the 003 migration
+  record so re-init reapplies. Segment files retained for forensics.
 - Monitoring: Prometheus `mca_x_mxmf_*` series; alert on
   `mca_x_mxmf_integrity_failures > 0`.

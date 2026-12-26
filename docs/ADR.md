@@ -19,17 +19,22 @@ fields, indexes, graph structures and separate embedding spaces.
 Confidence is null until calibrated; epistemic status is explicit;
 generated statements are never auto-VERIFIED.
 
-## ADR-004: Deterministic routing first; learned routing experimental
+## ADR-004: Deterministic routing first; learned routing gated (v0.5.0)
 Keyword/intent classification with confidence is transparent and testable.
-Centroid learned router ships off-by-default with a baseline evaluation
-harness. Gumbel-Softmax/STE/GRPO are research-only.
+Centroid learned router ships behind an evaluation gate: it routes only
+after beating the deterministic baseline by a configured margin on a
+held-out split of consented examples, and auto-disables on regression.
+Gumbel-Softmax/STE/GRPO are documented research directions, not code.
 
 ## ADR-005: Model policy at the router
 No Gemma anywhere (hard exclusion, tested). Default NVIDIA Nemotron 3.5
 Lightning where an NVIDIA key exists; MiniMax M3.1 Flash fallback; local
 extractive fallback honestly labelled, never presented as an LLM.
 
-## ADR-006: Experimental isolation
-Tensor memory, HDC/VSA and learned routing are flag-isolated from the
-production-critical memory path; every compression/approximation reports
-measured error against an uncompressed/authoritative baseline.
+## ADR-006: Measured approximation, supported flags (v0.5.0)
+Tensor memory and HDC/VSA are supported with config flags
+(MCA_X_TENSORS / MCA_X_HDC, default on); learned routing is gate-isolated
+(ADR-004); neural arithmetic coding is experimental-archival and
+explicit-only. Every compression/approximation reports measured error
+against an uncompressed/authoritative baseline; canonicals are never
+overwritten by derivatives.

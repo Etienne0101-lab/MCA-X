@@ -344,9 +344,31 @@ class VectorQuant(Codec):
         return struct.pack(f"<{len(vec)}f", *vec)
 
 
+class NeuralArith(Codec):
+    """Neural arithmetic coding (v0.5.0, built out): PAQ-style neural
+    context-mixing MLP + exact binary range coder, pure stdlib.
+    Experimental-archival: never selected by any deployment profile,
+    never in the active pathway; explicit request only. Exact lossless
+    (SHA-256 verified); slow — measured vs lzma/zstd in BENCHMARKS.md."""
+    name = "neural-arith"; version = "1"
+    data_types = ("text", "bytes")
+    encode_complexity = "O(n) bits, online SGD per bit (slow)"
+    decode_complexity = "O(n) bits, identical learning replay (slow)"
+    reconstruction = "decoder + pinned seed/architecture/hyperparams"
+    limitations = ("small online model (not LLM-class); input cap "
+                   "256 KiB/object chunked at 32 KiB; archival only")
+    compatibility = "experimental-archival"
+    def encode(self, data, params=None):
+        from . import neural_arith
+        return neural_arith.encode(data)
+    def decode(self, data, params=None):
+        from . import neural_arith
+        return neural_arith.decode(data, params)
+
+
 REGISTRY = {c.name: c for c in
             [Identity(), Zlib(), Gzip(), Bz2(), Lzma(), StructuredJson(),
-             Delta(), Zstd(), OpenZL(), VectorQuant()]}
+             Delta(), Zstd(), OpenZL(), VectorQuant(), NeuralArith()]}
 
 
 def get_codec(name: str) -> Codec:

@@ -316,9 +316,18 @@ class TestHDCRouting(unittest.TestCase):
         ev = router.evaluate(examples, s.list_domains())
         self.assertIn("deterministic_accuracy", ev)
         self.assertFalse(ev["promote_to_production"])
-    def test_learned_routing_off_by_default(self):
+    def test_learned_routing_gate_default_deterministic(self):
+        # v0.5.0: mode is "auto" but the gate keeps deterministic routing
+        # until held-out evidence beats the baseline by the margin.
         os.environ.pop("MCA_X_LEARNED_ROUTING", None)
-        self.assertFalse(routing.learned_routing_enabled())
+        self.assertEqual(routing.learned_routing_mode(), "auto")
+        gate = routing.RoutingGate()
+        self.assertFalse(gate.enabled)
+        os.environ["MCA_X_LEARNED_ROUTING"] = "off"
+        try:
+            self.assertFalse(routing.learned_routing_enabled())
+        finally:
+            os.environ.pop("MCA_X_LEARNED_ROUTING", None)
 
 class TestBenchmarkEdgeHardware(unittest.TestCase):
     def test_benchmark_smoke(self):

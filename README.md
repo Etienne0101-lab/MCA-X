@@ -6,7 +6,22 @@ model-independent cognitive substrate: the LLM does generative language
 reasoning; MCA-X supplies persistent, typed, structured, evidence-aware,
 cross-domain memory and reasoning orchestration.
 
-**Release v0.4.0 — MCA-X Memory Fabric (MXMF).** Adaptive tiered
+**Release v0.5.0 — build-out: every unfinished component finished.**
+Neural arithmetic coding implemented (experimental-archival, exact,
+ratio 2.072 vs lzma 2.028 on an 8 KB real-doc sample at ~700× encode
+cost); KVTC algorithm components implemented with measured
+attention-output error; MXMF fabric parity on Postgres; real GPU
+Compose profile (Ollama + NVIDIA reservation); real Android edge app
+source (Kotlin, framework-only, APK built in CI); learned-routing
+evaluation gate (auto-enable on held-out margin, auto-disable on
+regression, consent-gated collection); tensor/HDC promoted with HDC
+persistence on both backends; production image ships
+OpenZL/zstd/encryption extras; scale paths indexed with exactness
+measured at 3,000 records. Remaining exceptions are account/host only:
+hosting/domain/TLS, provider keys, CI workflow paste, GPU host,
+on-device APK proof. See docs/VERIFICATION.md.
+
+**v0.4.0 — MCA-X Memory Fabric (MXMF).** Adaptive tiered
 compression/storage/retrieval beneath MCA-X memory: codec registry +
 policy engine (exact fidelity can never go lossy), ACMM tier placement
 T0–T4, selective segment retrieval, consolidation, vector/KV/model-

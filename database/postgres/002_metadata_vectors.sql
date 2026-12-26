@@ -5,10 +5,11 @@
 -- runner (mca_x.pgstore.apply_migrations) applies both in order and
 -- records them in schema_migrations. Idempotent where Postgres allows.
 CREATE EXTENSION IF NOT EXISTS vector;
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
+-- gen_random_uuid() is core since PG13; no pgcrypto needed.
 
 -- Record IDs are operator/ingest-deterministic text IDs, not only UUIDs.
 ALTER TABLE records ALTER COLUMN record_id TYPE TEXT USING record_id::text;
+ALTER TABLE record_versions ALTER COLUMN record_id TYPE TEXT USING record_id::text;
 ALTER TABLE records ADD COLUMN IF NOT EXISTS superseded_by TEXT;
 ALTER TABLE entities ADD COLUMN IF NOT EXISTS epistemic_status TEXT DEFAULT 'UNKNOWN';
 ALTER TABLE entities ADD COLUMN IF NOT EXISTS provenance JSONB DEFAULT '{}';

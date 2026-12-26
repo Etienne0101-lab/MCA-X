@@ -3,7 +3,7 @@
 -- runs without this. Apply via docker compose --profile postgres, or:
 --   psql "$DATABASE_URL" -f database/postgres/001_init.sql
 CREATE EXTENSION IF NOT EXISTS vector;
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
+-- gen_random_uuid() is core since PG13; no pgcrypto needed.
 
 CREATE TABLE IF NOT EXISTS domains (
   domain_id TEXT NOT NULL, version TEXT NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'default',

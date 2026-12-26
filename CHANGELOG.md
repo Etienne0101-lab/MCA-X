@@ -1,5 +1,72 @@
 # Changelog
 
+## 0.5.0 — Build-out: all unfinished components (2026-12-25)
+- Neural arithmetic coding, real: PAQ-style neural context-mixing MLP
+  (orders 0/1/2 + hashed embedding, online SGD identical in
+  encoder/decoder) driving an exact binary range coder, pure stdlib,
+  pinned seed/architecture/hyperparams in codec metadata, SHA-256
+  verified, 256 KiB input cap chunked at 32 KiB. Registered
+  experimental-archival: explicit request only, never a profile
+  default, never the active pathway. Measured (8 KB real-doc sample):
+  ratio 2.072 vs lzma 2.028 / zstd 1.948 / bz2 2.087, encode 2,320 ms
+  (~700× lzma) — archival profile, honestly labelled.
+- KVTC algorithm components (`mca_x/mxmf/kvtc.py`): per-head/channel PCA
+  basis calibration (numpy eigh fast path, pure-Python power-iteration
+  fallback; basis stored in blob), greedy marginal-gain bit allocation,
+  coefficient quantization, entropy coding, attention-output error
+  measured. Integrated into SessionKVCache (mode="kvtc", precision
+  profiles, exact fallback). 256-token balanced: ratio 2.626, attention
+  relative Frobenius 0.054, mean output cosine 0.9986. Live
+  model-internal KV still needs a local runtime (host exception).
+- Postgres MXMF backend: one fabric logic over a dialect adapter —
+  objects/segments (BYTEA)/manifest/tiers/consolidation/metrics/
+  artifacts parity with SQLite; migrations 003 (denormalized manifest
+  columns + entity table + indexes) and 004 (record_versions TEXT
+  repair, HDC table, routing consent, scale indexes); fresh-install
+  pgcrypto dependence removed. Integration-tested against real
+  PostgreSQL 16.2 locally and pgvector/pg16 in CI; rollback drops
+  tables + migration record, re-init reapplies (tested).
+- GPU deployment profile: `docker-compose.gpu.yml` — pinned Ollama
+  image, NVIDIA device reservation, model-pull init service,
+  healthchecks, MCA-X wired via MCA_X_LLM_BASE_URL /
+  MCA_X_EMBEDDING_*; driver/Container Toolkit prerequisites documented;
+  CI validates rendering of both compose files. GPU execution is a
+  host capability.
+- Android edge app (`android/`): framework-only Kotlin (no AndroidX, no
+  third-party deps) — local SQLite memory with verbatim envelopes,
+  offline token search showing epistemic status + provenance, sync
+  push/pull with API key encrypted under AndroidKeyStore AES-GCM,
+  hardware detection. CI android-build job produces the debug APK;
+  compile proof lands with Stephen's workflow paste. Python edge
+  client retained. Additive `GET /api/v1/memory/records` sync-pull
+  endpoint (reader role, envelopes attached).
+- Learned routing finished: RoutingGate auto-enables only when held-out
+  accuracy beats deterministic by the configured margin (default 0.05,
+  ≥20 examples, deterministic split), auto-disables on regression;
+  collection consent-gated (`POST /api/v1/routing/examples`,
+  `GET /api/v1/routing/status`); retrieval plan labels the router.
+  GRPO/STE/Gumbel remain documented research directions, no code.
+- Tensor + HDC promoted: supported status, MCA_X_TENSORS (alias
+  MCA_X_EXPERIMENTAL_TENSORS) / MCA_X_HDC config flags, HDC binding
+  persistence + query endpoints on SQLite and Postgres, measured
+  tensor/HDC benchmark rows.
+- Production image installs `production` extras by default (postgres,
+  pdf, openzl, zstd, encryption); CI docker smoke asserts OpenZL/zstd
+  availability + Fernet round-trip. Bare-metal capability detection
+  unchanged.
+- Scale: manifest search SQL-filtered on indexed columns (p50 1.96 ms
+  at 1,000 objects); vector search exact bounded materialization
+  (3,000 scanned, 8 envelopes materialized, top-8 brute-force-identical,
+  p50 164 ms SQLite); retrieval p50 48.9 ms at 3,000 records;
+  prefilter top-8 overlap 0.875 vs brute force, measured.
+- Sweep: every stub/unavailable/experimental/TODO hit built out,
+  removed, or reclassified as account/host/optional-dependency
+  exception in docs/VERIFICATION.md. No placeholder endpoints, no
+  refuse-only interfaces.
+- 182 tests (176 local pass, 6 Postgres-gated; Postgres suite also run
+  locally against real PG 16.2). CI updated once: test + docker
+  (GPU render + extras assert) + postgres/MXMF + android-build.
+
 ## 0.4.0 — MCA-X Memory Fabric (MXMF) (2026-12-25)
 - Native memory fabric beneath MCA-X (additive mxmf_* tables + filesystem
   content-addressable segments; rollback tested; existing APIs/records

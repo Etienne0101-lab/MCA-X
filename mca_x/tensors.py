@@ -1,4 +1,4 @@
-"""EXPERIMENTAL tensor memory (flag-isolated from the production path).
+"""Tensor memory (supported; disable with MCA_X_TENSORS=0).
 
 Dense/sparse ND arrays, slicing, int8 quantization, low-rank matrix
 approximation via power-iteration SVD (stdlib only). Every compression is

@@ -15,7 +15,7 @@ distribution, filtering and retrieval depth decide actual cost. Hard
 constraints bind typed records, symbolic operations, structured decoding
 and tool execution — an external backend cannot prune arbitrary transformer
 hidden states. STE/Gumbel-Softmax/GRPO are unnecessary for a deterministic
-router and remain research-only.
+router and remain documented research directions (no code).
 
 ## Consolidation decision (founding release)
 Zero-dependency Python 3.11+ stdlib + SQLite core, so every subsystem
@@ -60,7 +60,8 @@ hypergraph; a dedicated graph engine only if benchmarks justify it.
   an explicit transformation. Embedding router sends hierarchy/taxonomy
   tasks to hyperbolic, the rest to Euclidean. Hashing embeddings are a
   lexical-semantic baseline, not a trained semantic model.
-- `tensors.py` — EXPERIMENTAL, flag-isolated: dense/sparse ND arrays,
+- `tensors.py` — supported tensor memory (`MCA_X_TENSORS=0` disables
+  endpoints): dense/sparse ND arrays,
   slicing, int8 quantization, low-rank matrix approximation by deflated
   power-iteration SVD. Reconstruction RMSE + compression ratio measured
   against the uncompressed baseline; integrity hash, domain/coordinate/
@@ -94,20 +95,25 @@ hypergraph; a dedicated graph engine only if benchmarks justify it.
   honestly labelled local extractive fallback, never presented as an LLM.
   MLA is investigated as a property of compatible model servers, never
   retrofitted into arbitrary pretrained models; Mamba/SSM hybrids plug in
-  as separate experimental providers behind the same interface.
+  as separate providers behind the same interface if an operator runs
+  one (evaluated in DEPENDENCY_AUDIT.md, not shipped code).
 - `orchestrator.py` — query → plan/decompose → domain select → retrieval →
   evidence assembly → inference → output validation → memory update
   (INFERRED only, never auto-VERIFIED). Retrieved content is fenced as
   untrusted data; prompt injection from memory cannot become a tool call.
-- `hdc.py` — EXPERIMENTAL hyperdimensional computing: bipolar hypervectors,
-  bind/bundle/role-filler, associative cleanup, measured collision/
-  capacity/noise metrics. Approximate by construction; the authoritative
-  symbolic store remains SQLite.
-- `routing.py` — EXPERIMENTAL learned routing, off by default
-  (`MCA_X_LEARNED_ROUTING=1`): validated-example collection, centroid
-  classifier, evaluation vs deterministic baseline. Gumbel-Softmax/STE/
-  GRPO/bi-level optimization are research-only until they beat the
-  baseline on held-out data.
+- `hdc.py` — supported hyperdimensional computing (`MCA_X_HDC=0`
+  disables endpoints): bipolar hypervectors, bind/bundle/role-filler,
+  associative cleanup, measured collision/capacity/noise metrics,
+  envelope-carrying bindings persisted on SQLite and Postgres.
+  Approximate by construction; the authoritative symbolic store remains
+  the record store.
+- `routing.py` — learned routing behind an evaluation gate
+  (`MCA_X_LEARNED_ROUTING=auto|off`, default auto): consent-gated
+  example collection, centroid classifier, deterministic held-out split;
+  the gate enables learned routing only when it beats the deterministic
+  baseline by the configured margin and auto-disables on regression.
+  Gumbel-Softmax/STE/GRPO/bi-level optimization are documented research
+  directions, not components.
 - `server.py` — API gateway on stdlib `http.server`: all versioned REST
   endpoints, OpenAPI document, hashed API-key auth, RBAC
   (reader/writer/admin), tenant isolation, rate limiting, request tracing
@@ -119,11 +125,18 @@ hypergraph; a dedicated graph engine only if benchmarks justify it.
   ingestion. `config.py` — fail-closed settings. `pgstore.py` —
   Postgres+pgvector backend, same store interface. `evaluate.py` —
   real-corpus evaluation harness.
-- `edge.py` / `hardware.py` — Android-edge client (local SQLite memory,
-  offline retrieval/validation, backend sync, graceful degradation) and
-  hardware capability detection with CPU fallback. No custom GPU kernels:
-  profile first, optimize measured bottlenecks (PyTorch/Triton/CUDA/Vulkan
-  evaluated in the dependency audit).
+- `edge.py` / `hardware.py` + `android/` — Android edge: Python client
+  (local SQLite memory, offline retrieval/validation, backend sync,
+  graceful degradation) and a framework-only Kotlin app (local SQLite,
+  offline envelope search, Keystore-encrypted API key, sync push/pull,
+  hardware detection; debug APK built in CI). No custom GPU kernels:
+  the GPU profile serves a local inference runtime (Ollama) — profile
+  first, optimize measured bottlenecks.
+- `mxmf/` — Memory Fabric: codec registry/policy (incl. neural
+  arithmetic coding, experimental-archival), ACMM tiers, SQL-indexed
+  manifest search, selective retrieval, consolidation, KVTC algorithm
+  components + session KV cache, model-artifact repository; one fabric
+  logic over SQLite/filesystem and Postgres/BYTEA. See docs/MXMF.md.
 
 ## Data flow for a reasoning query
 1. AuthN/Z, rate limit, trace ID. 2. Intent + domain classification,

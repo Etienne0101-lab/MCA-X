@@ -1,12 +1,14 @@
 """MXMF core: unified memory access over tiered, content-addressable,
 selectively-decompressed segments (MXMF-5/8/11 + integrity/recovery).
 
-Storage: additive SQLite tables (mxmf_*) in the MCA-X database +
-filesystem content-addressable segments when the DB is a file (segment
-bytes in SQLite blob for :memory:). Rollback = drop mxmf_* tables;
-canonical MCA-X records are never touched. Tenant isolation: segment
-ids are tenant-scoped hashes and no compression dictionary is shared
-across tenants (each object encodes independently).
+Storage: additive mxmf_* tables in the MCA-X database on BOTH backends
+(SQLite single-node profile with filesystem content-addressable segments
+when the DB is a file; Postgres+pgvector profile with BYTEA segments,
+migration 003/004) behind one dialect adapter — same fabric logic,
+same API, parity-tested. Rollback = drop mxmf_* tables; canonical
+MCA-X records are never touched. Tenant isolation: segment ids are
+tenant-scoped hashes and no compression dictionary is shared across
+tenants (each object encodes independently).
 
 Selective retrieval: manifest search reads metadata only; get() reads
 and decodes exactly one segment (read counters prove it in tests).
@@ -25,9 +27,17 @@ CREATE TABLE IF NOT EXISTS mxmf_objects(
   object_id TEXT PRIMARY KEY, tenant_id TEXT, domain_id TEXT,
   memory_type TEXT, record_id TEXT, tier TEXT, fidelity TEXT,
   canonical INTEGER, content_hash TEXT, segment_id TEXT,
-  priority REAL, metadata TEXT, created_at TEXT, updated_at TEXT);
+  priority REAL, metadata TEXT, created_at TEXT, updated_at TEXT,
+  epistemic_status TEXT, valid_from TEXT, valid_until TEXT);
 CREATE INDEX IF NOT EXISTS idx_mxmf_obj ON mxmf_objects(tenant_id, domain_id, tier);
 CREATE INDEX IF NOT EXISTS idx_mxmf_hash ON mxmf_objects(tenant_id, content_hash);
+CREATE INDEX IF NOT EXISTS idx_mxmf_epistemic ON mxmf_objects(tenant_id, epistemic_status, memory_type);
+CREATE INDEX IF NOT EXISTS idx_mxmf_temporal ON mxmf_objects(tenant_id, valid_from, valid_until);
+CREATE INDEX IF NOT EXISTS idx_mxmf_priority ON mxmf_objects(tenant_id, priority DESC);
+CREATE TABLE IF NOT EXISTS mxmf_object_entities(
+  object_id TEXT, tenant_id TEXT, entity_id TEXT,
+  PRIMARY KEY(object_id, entity_id));
+CREATE INDEX IF NOT EXISTS idx_mxmf_entities ON mxmf_object_entities(tenant_id, entity_id);
 CREATE TABLE IF NOT EXISTS mxmf_segments(
   segment_id TEXT PRIMARY KEY, tenant_id TEXT, codec TEXT, codec_version TEXT,
   profile TEXT, lossy INTEGER, params TEXT, raw_len INTEGER, stored_len INTEGER,
@@ -58,18 +68,47 @@ TIER_CODEC = {  # (data_type-agnostic default per tier; policy still applies)
 }
 
 
+def _loads(value):
+    """JSON column value: TEXT on SQLite, already-parsed on Postgres."""
+    if value is None:
+        return None
+    return value if isinstance(value, (dict, list)) else json.loads(value)
+
+
+class _DbAdapter:
+    """One fabric logic, two SQL dialects. Translates ? placeholders to
+    %s for Postgres; everything else (upserts, CASE, LIKE) is written in
+    the common subset. Rows are dict-like on both backends."""
+
+    def __init__(self, conn, dialect):
+        self._conn = conn
+        self.dialect = dialect
+
+    def execute(self, sql, args=()):
+        if self.dialect == "postgres":
+            sql = sql.replace("?", "%s")
+        return self._conn.execute(sql, tuple(args))
+
+    def executescript(self, script):
+        return self._conn.executescript(script)
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+
 class MemoryFabric:
     def __init__(self, store, segment_root=None, profile="BALANCED",
                  t0_capacity=128, encrypt=False, weights=None,
                  domain_overrides=None):
         if not hasattr(store, "conn"):
-            raise ValidationError(
-                "MXMF segment store requires the SQLite profile in v0.4.0; "
-                "Postgres DDL ships in database/postgres/003_mxmf.sql and "
-                "the pg fabric backend is the next milestone (existing "
-                "MCA-X APIs are unaffected)")
+            raise ValidationError("MXMF requires a store with a DB connection")
         self.store = store
-        self.conn = store.conn
+        self.backend = ("postgres" if str(getattr(store, "backend_name", ""))
+                        .startswith("postgres") else "sqlite")
+        self.conn = _DbAdapter(store.conn, self.backend)
         self.profile = profile
         self.weights = weights
         self.domain_overrides = domain_overrides
@@ -77,7 +116,9 @@ class MemoryFabric:
         self._fernet = None
         if encrypt:
             self._fernet = self._load_fernet()  # fail-closed
-        if segment_root is None and getattr(store, "path", ":memory:") != ":memory:":
+        if self.backend == "postgres":
+            segment_root = None  # segments are BYTEA rows on Postgres
+        elif segment_root is None and getattr(store, "path", ":memory:") != ":memory:":
             segment_root = os.path.abspath(store.path) + ".mxmf-segments"
         self.segment_root = segment_root
         if segment_root:
@@ -89,8 +130,58 @@ class MemoryFabric:
         self.predictive_enabled = True
         self.prediction_budget = 8
         with self._lock:
-            self.conn.executescript(SCHEMA)
+            if self.backend == "postgres":
+                from ..pgstore import apply_migrations
+                apply_migrations(store.database_url)
+            else:
+                self.conn.executescript(SCHEMA)
+                self._migrate_sqlite()
+            self._backfill_index_columns()
             self.conn.commit()
+
+    def _bool(self, value):
+        return bool(value) if self.backend == "postgres" else (1 if value else 0)
+
+    def _migrate_sqlite(self):
+        cols = {r["name"] for r in
+                self.conn.execute("PRAGMA table_info(mxmf_objects)")}
+        for col in ("epistemic_status", "valid_from", "valid_until"):
+            if col not in cols:
+                self.conn.execute(
+                    f"ALTER TABLE mxmf_objects ADD COLUMN {col} TEXT")
+        self.conn.executescript(
+            "CREATE INDEX IF NOT EXISTS idx_mxmf_epistemic ON "
+            "mxmf_objects(tenant_id, epistemic_status, memory_type);"
+            "CREATE INDEX IF NOT EXISTS idx_mxmf_temporal ON "
+            "mxmf_objects(tenant_id, valid_from, valid_until);"
+            "CREATE INDEX IF NOT EXISTS idx_mxmf_priority ON "
+            "mxmf_objects(tenant_id, priority DESC);"
+            "CREATE TABLE IF NOT EXISTS mxmf_object_entities("
+            "object_id TEXT, tenant_id TEXT, entity_id TEXT, "
+            "PRIMARY KEY(object_id, entity_id));"
+            "CREATE INDEX IF NOT EXISTS idx_mxmf_entities ON "
+            "mxmf_object_entities(tenant_id, entity_id);")
+
+    def _backfill_index_columns(self):
+        """Denormalized manifest columns for pre-v0.5 objects (both
+        backends, idempotent)."""
+        rows = self.conn.execute(
+            "SELECT object_id, tenant_id, metadata FROM mxmf_objects "
+            "WHERE epistemic_status IS NULL").fetchall()
+        for r in rows:
+            obj = _loads(r["metadata"]) or {}
+            env = obj.get("envelope") or {}
+            temporal = env.get("temporal") or {}
+            self.conn.execute(
+                "UPDATE mxmf_objects SET epistemic_status=?, valid_from=?, "
+                "valid_until=? WHERE object_id=?",
+                (env.get("epistemic_status"), temporal.get("valid_from"),
+                 temporal.get("valid_until"), r["object_id"]))
+            for entity_id in obj.get("entity_ids") or []:
+                self.conn.execute(
+                    "INSERT INTO mxmf_object_entities VALUES(?,?,?) "
+                    "ON CONFLICT(object_id, entity_id) DO NOTHING",
+                    (r["object_id"], r["tenant_id"], entity_id))
 
     # ---------------------------------------------------------- encryption
     @staticmethod
@@ -113,7 +204,7 @@ class MemoryFabric:
     def _counter(self, tenant, name, delta=1.0):
         self.conn.execute(
             "INSERT INTO mxmf_counters VALUES(?,?,?) ON CONFLICT(tenant_id,name) "
-            "DO UPDATE SET value=value+excluded.value", (tenant, name, delta))
+            "DO UPDATE SET value=mxmf_counters.value+excluded.value", (tenant, name, delta))
 
     def _audit(self, tenant, actor, action, detail):
         self.conn.execute("INSERT INTO mxmf_audit(tenant_id,actor,action,detail,ts) "
@@ -152,9 +243,9 @@ class MemoryFabric:
         self.conn.execute(
             "INSERT INTO mxmf_segments VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (segment_id, tenant, meta["codec"], meta["codec_version"],
-             meta["profile"], 1 if meta["lossy"] else 0,
+             meta["profile"], self._bool(meta["lossy"]),
              canonical_json(meta["params"]), meta["raw_len"],
-             len(stored), 1, encrypted, location, blob, now_iso()))
+             len(stored), 1, self._bool(encrypted), location, blob, now_iso()))
         return segment_id, False
 
     def _read_segment(self, segment_id, tenant):
@@ -175,7 +266,7 @@ class MemoryFabric:
             stored = fernet.decrypt(stored)
         meta = {"codec": row["codec"], "codec_version": row["codec_version"],
                 "profile": row["profile"], "lossy": bool(row["lossy"]),
-                "params": json.loads(row["params"] or "{}")}
+                "params": _loads(row["params"]) or {}}
         return codecs.decode_with_meta(stored, meta), meta
 
     def _release_segment(self, segment_id):
@@ -218,14 +309,26 @@ class MemoryFabric:
             errors = validate_object(obj)
             if errors:
                 raise ValidationError(f"invalid memory object: {errors}")
+            env = obj.get("envelope") or {}
+            temporal = env.get("temporal") or {}
             self.conn.execute(
-                "INSERT INTO mxmf_objects VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO mxmf_objects(object_id,tenant_id,domain_id,"
+                "memory_type,record_id,tier,fidelity,canonical,content_hash,"
+                "segment_id,priority,metadata,created_at,updated_at,"
+                "epistemic_status,valid_from,valid_until) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (obj["object_id"], tenant, obj["domain_id"], obj["memory_type"],
                  obj["record_id"], tier, obj["fidelity_requirement"],
-                 1 if obj["canonical_object"] else 0,
+                 self._bool(obj["canonical_object"]),
                  obj["integrity"]["content_hash"], segment_id,
                  score["score"], canonical_json(obj), obj["created_at"],
-                 obj["updated_at"]))
+                 obj["updated_at"], env.get("epistemic_status"),
+                 temporal.get("valid_from"), temporal.get("valid_until")))
+            for entity_id in obj.get("entity_ids") or []:
+                self.conn.execute(
+                    "INSERT INTO mxmf_object_entities VALUES(?,?,?) "
+                    "ON CONFLICT(object_id, entity_id) DO NOTHING",
+                    (obj["object_id"], tenant, entity_id))
             self._counter(tenant, "objects_put")
             if deduped:
                 self._counter(tenant, "exact_dedup_hits")
@@ -256,7 +359,7 @@ class MemoryFabric:
         return row
 
     def get_metadata(self, object_id, tenant="default") -> dict:
-        return json.loads(self._row(object_id, tenant)["metadata"])
+        return _loads(self._row(object_id, tenant)["metadata"])
 
     def get(self, object_id, tenant="default", actor="system") -> dict:
         """Selective retrieval: decode exactly this object's segment,
@@ -269,7 +372,7 @@ class MemoryFabric:
                 self.conn.commit()
                 return self._t0[cache_key]
             row = self._row(object_id, tenant)
-            obj = json.loads(row["metadata"])
+            obj = _loads(row["metadata"])
             started = time.perf_counter()
             data, meta = self._read_segment(row["segment_id"], tenant)
             if sha256_hex(data) != obj["integrity"]["content_hash"]:
@@ -291,8 +394,9 @@ class MemoryFabric:
                 "VALUES(?,?,?,?,?)",
                 (tenant, object_id, obj.get("domain_id"), "get", now_iso()))
             self.conn.execute(
-                "UPDATE mxmf_predictions SET hit=1 WHERE tenant_id=? AND "
-                "object_id=? AND hit=0", (tenant, object_id))
+                "UPDATE mxmf_predictions SET hit=? WHERE tenant_id=? AND "
+                "object_id=? AND hit=?",
+                (self._bool(True), tenant, object_id, self._bool(False)))
             self._counter(tenant, "objects_retrieved")
             self._counter(tenant, "retrieval_latency_ms_total",
                           (time.perf_counter() - started) * 1000)
@@ -316,35 +420,45 @@ class MemoryFabric:
         if domain_id:
             q += " AND domain_id=?"; args.append(domain_id)
         q += " ORDER BY priority DESC LIMIT ?"; args.append(int(limit))
-        return [json.loads(r["metadata"])
+        return [_loads(r["metadata"])
                 for r in self.conn.execute(q, args).fetchall()]
 
     def search_manifest(self, tenant="default", domain_id=None, entity_id=None,
                         epistemic_status=None, memory_type=None, text=None,
                         as_of=None, limit=50):
-        """MMI manifest search: metadata only, zero segment decompression."""
-        objs = self.list_objects(tenant, domain_id=domain_id, limit=10000)
-        out = []
-        for o in objs:
-            env = o["envelope"]
-            if entity_id and entity_id not in (o.get("entity_ids") or []):
-                continue
-            if epistemic_status and env.get("epistemic_status") != epistemic_status:
-                continue
-            if memory_type and o.get("memory_type") != memory_type:
-                continue
-            if as_of:
-                t = env.get("temporal") or {}
-                if t.get("valid_from") and str(t["valid_from"]) > str(as_of):
-                    continue
-                if t.get("valid_until") and str(as_of) > str(t["valid_until"]):
-                    continue
-            if text and text.lower() not in canonical_json(o).lower():
-                continue
-            out.append(o)
-            if len(out) >= limit:
-                break
-        return out
+        """MMI manifest search: SQL filters on indexed denormalized
+        columns, metadata only, zero segment decompression. Exact same
+        semantics as the v0.4 in-Python filter (parity-tested)."""
+        q = ("SELECT o.metadata FROM mxmf_objects o WHERE o.tenant_id=?")
+        args = [tenant]
+        if domain_id:
+            q += " AND o.domain_id=?"; args.append(domain_id)
+        if epistemic_status:
+            q += " AND o.epistemic_status=?"; args.append(epistemic_status)
+        if memory_type:
+            q += " AND o.memory_type=?"; args.append(memory_type)
+        if entity_id:
+            q += (" AND EXISTS (SELECT 1 FROM mxmf_object_entities e "
+                  "WHERE e.object_id=o.object_id AND e.tenant_id=? "
+                  "AND e.entity_id=?)")
+            args += [tenant, entity_id]
+        if as_of:
+            # ISO text on sqlite, timestamptz on pg; a date as_of means
+            # that day 00:00 on both (valid_from<=as_of<=valid_until)
+            cast = "::timestamptz" if self.backend == "postgres" else ""
+            q += (f" AND (o.valid_from IS NULL OR o.valid_from<=?{cast})"
+                  f" AND (o.valid_until IS NULL OR o.valid_until>=?{cast})")
+            args += [str(as_of), str(as_of)]
+        if text:
+            like = "ILIKE" if self.backend == "postgres" else "LIKE"
+            meta = "o.metadata::text" if self.backend == "postgres" else "o.metadata"
+            esc = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            q += f" AND {meta} {like} ? ESCAPE '\\'"
+            args.append(f"%{esc}%")
+        q += " ORDER BY o.priority DESC LIMIT ?"
+        args.append(int(limit))
+        return [_loads(r["metadata"])
+                for r in self.conn.execute(q, args).fetchall()]
 
     # ------------------------------------------------------------ tier ops
     def move_tier(self, object_id, tier, tenant="default", actor="system",
@@ -356,7 +470,7 @@ class MemoryFabric:
             raise ValidationError("tier must be T0..T4")
         with self._lock:
             row = self._row(object_id, tenant)
-            obj = json.loads(row["metadata"])
+            obj = _loads(row["metadata"])
             if tier == "T0":  # promote into active cache
                 result = self.get(object_id, tenant, actor)
                 self._counter(tenant, "promotions"); self.conn.commit()
@@ -406,6 +520,9 @@ class MemoryFabric:
             row = self._row(object_id, tenant)
             self.conn.execute("DELETE FROM mxmf_objects WHERE object_id=?",
                               (object_id,))
+            self.conn.execute(
+                "DELETE FROM mxmf_object_entities WHERE object_id=?",
+                (object_id,))
             self._release_segment(row["segment_id"])
             self._t0.pop((tenant, object_id), None)
             self._audit(tenant, actor, "delete", {"object_id": object_id})
@@ -570,7 +687,7 @@ class MemoryFabric:
                     "stats": stats}
         rows = self.conn.execute(
             "SELECT object_id, domain_id, COUNT(*) c FROM mxmf_access "
-            "WHERE tenant_id=? GROUP BY object_id ORDER BY c DESC LIMIT ?",
+            "WHERE tenant_id=? GROUP BY object_id, domain_id ORDER BY c DESC LIMIT ?",
             (tenant, budget * 3)).fetchall()
         candidates = []
         for r in rows:
@@ -602,7 +719,7 @@ class MemoryFabric:
 
     def prediction_stats(self, tenant="default"):
         row = self.conn.execute(
-            "SELECT COUNT(*) n, COALESCE(SUM(hit),0) h FROM mxmf_predictions "
+            "SELECT COUNT(*) n, COALESCE(SUM(CASE WHEN hit THEN 1 ELSE 0 END),0) h FROM mxmf_predictions "
             "WHERE tenant_id=?", (tenant,)).fetchone()
         n, h = row["n"], row["h"]
         return {"predictions": n, "hits": h,
@@ -676,10 +793,17 @@ class MemoryFabric:
     def rollback(self):
         """Remove MXMF entirely; canonical MCA-X records untouched."""
         with self._lock:
-            for table in ("mxmf_objects", "mxmf_segments", "mxmf_access",
+            for table in ("mxmf_object_entities", "mxmf_objects",
+                          "mxmf_segments", "mxmf_access",
                           "mxmf_audit", "mxmf_counters", "mxmf_predictions",
                           "mxmf_artifacts"):
-                self.conn.execute(f"DROP TABLE IF EXISTS {table}")
+                self.conn.execute(f"DROP TABLE IF EXISTS {table} CASCADE"
+                                  if self.backend == "postgres"
+                                  else f"DROP TABLE IF EXISTS {table}")
+            if self.backend == "postgres":
+                # allow 003 to re-apply on next fabric init
+                self.conn.execute(
+                    "DELETE FROM schema_migrations WHERE name='003_mxmf.sql'")
             self.conn.commit()
             self._t0.clear()
         return {"rolled_back": True,

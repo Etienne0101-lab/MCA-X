@@ -1,5 +1,11 @@
 # MCA-X Repository Audit & MXMF Integration Assessment (MXMF-0)
 
+> **Superseded in part by v0.5.0 build-out** (2026-12-25): KVTC algorithm
+> components, neural arithmetic coding, Postgres MXMF backend, GPU profile,
+> Android app and routing gate are now implemented — see
+> docs/IMPLEMENTATION_LOG.md §v0.5.0. This audit is retained as the
+> dated v0.4.0 record it was.
+
 Verified from source at v0.3.0 (remote `7e874c28`, 58 files), not from
 documentation claims. Baseline before MXMF changes: **127 tests, 124 pass
 locally, 3 Postgres integration CI-gated**; BEIR SciFact real-corpus

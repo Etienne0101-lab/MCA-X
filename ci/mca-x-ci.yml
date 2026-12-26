@@ -1,6 +1,8 @@
 # GitHub Actions CI. NOTE: copy this file to .github/workflows/mca-x-ci.yml
 # in the repo (the connector used to push cannot write .github/workflows/).
-# Stephen: re-paste this updated file ONCE for v0.4.0 (docker + postgres + mxmf jobs).
+# Stephen: re-paste this updated file ONCE for v0.5.0 (test + docker +
+# postgres/MXMF + android-build jobs; GPU compose rendering validated,
+# GPU execution itself needs your GPU host).
 name: MCA-X CI
 on: [push, pull_request]
 jobs:
@@ -36,6 +38,8 @@ jobs:
           curl -sf -X POST http://127.0.0.1:18765/api/v1/embeddings/search \
             -H 'Content-Type: application/json' \
             -d '{"query":"dependency vulnerability","top_k":3}'
+          curl -sf "http://127.0.0.1:18765/api/v1/memory/records?limit=5"
+          curl -sf http://127.0.0.1:18765/api/v1/routing/status
       - name: Fail-closed auth smoke (no keys, no dev mode -> refuse)
         run: |
           if timeout 5 python -m mca_x --db /tmp/smoke2.db serve --port 18766; then
@@ -53,8 +57,33 @@ jobs:
           POSTGRES_PASSWORD: ci-postgres-password
           MCA_X_DOMAIN: localhost
         run: docker compose config -q
-      - name: Build image
+      - name: Validate compose GPU profile rendering
+        env:
+          MCA_X_API_KEYS: ci-admin-key-1234567890:admin:default
+          POSTGRES_PASSWORD: ci-password
+          MCA_X_DOMAIN: localhost
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.gpu.yml \
+            --profile gpu config -q
+          docker compose -f docker-compose.yml -f docker-compose.gpu.yml \
+            --profile gpu config | grep -A3 inference-gpu
+      - name: Build image (production extras by default)
         run: docker build -t mca-x:ci .
+      - name: Assert production extras in image (OpenZL/zstd/encryption)
+        run: |
+          docker run --rm mca-x:ci python3 -c "
+          from mca_x.mxmf import codecs
+          report = {r['name']: r for r in codecs.registry_report()}
+          assert report['openzl']['available'], report['openzl']
+          assert report['zstd']['available'], report['zstd']
+          d = b'production extras payload ' * 100
+          e, m = codecs.encode_with_policy(d, 'bytes', 'exact', requested='neural-arith')
+          assert codecs.decode_with_meta(e, m) == d
+          from cryptography.fernet import Fernet
+          key = Fernet.generate_key()
+          assert Fernet(key).decrypt(Fernet(key).encrypt(d)) == d
+          print('production extras ok: openzl + zstd available, Fernet exact')
+          "
       - name: Run container smoke (dev mode inside container only)
         run: |
           docker run -d --name mca-x-ci -e MCA_X_DEV_MODE=1 -p 18767:8765 mca-x:ci
@@ -93,9 +122,9 @@ jobs:
           python-version: "3.12"
       - name: Install postgres extra
         run: pip install -e '.[postgres]'
-      - name: Apply migrations 001+002
+      - name: Apply migrations 001-004
         run: python -m mca_x migrate
-      - name: Postgres integration tests (pgvector + metadata filters)
+      - name: Postgres integration tests (pgvector + MXMF fabric parity)
         run: python -m unittest tests.test_postgres_integration -v
       - name: Backup/restore drill (pg_dump -> restore -> query)
         run: |
@@ -103,3 +132,25 @@ jobs:
           test -s /tmp/mca_x-ci-backup.sql
           PGPASSWORD=ci-postgres-password psql -h 127.0.0.1 -U mca_x -d mca_x \
             -c "SELECT count(*) FROM embeddings;"
+
+  android-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Build debug APK (framework-only Kotlin app)
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mca-x-edge-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

@@ -4,15 +4,28 @@ Target reference: Samsung Galaxy S24 FE — Exynos 2400e, ARM64, 8 GB RAM.
 Always runtime-detect actual hardware; 8 GB device RAM is not 8 GB
 available to a model.
 
-## What runs on device (this release)
-`mca_x/edge.py` — `EdgeClient`: local SQLite memory (same typed records,
-validators, epistemic statuses), offline domain-gated retrieval, local
-validation, capability reporting, and sync of local records to the backend
-API (`POST /api/v1/memory/records`) when online. Offline, records are
-retained locally and sync reports `offline … retained locally` — graceful
-degradation, no data loss. The zero-dependency core is the enabler: it runs
-under Termux/Pydroid-style Python or embedded in an app shell without a
-native build.
+## What runs on device (v0.5.0)
+Two clients, same backend contract:
+
+1. **`android/` — real Android app** (Kotlin, framework-only: no
+   AndroidX, no third-party dependencies). Local SQLite memory storing
+   records with their full metadata envelopes verbatim; offline
+   token-overlap search showing epistemic status + provenance per hit;
+   sync pushes unsynced records to `POST /api/v1/memory/records` and
+   pulls `GET /api/v1/memory/records`; API key encrypted under an
+   AndroidKeyStore AES-GCM key (plaintext never on disk); hardware
+   detection (model/SoC/ABI/RAM). The debug APK is built by the CI
+   `android-build` job (Gradle 8.7, JDK 17) once `ci/mca-x-ci.yml` is
+   pasted into `.github/workflows/` — the authoring VM has no Android
+   SDK, so APK compile proof comes from CI and on-device proof from
+   installing it on the S24 FE. Neither is claimed before it happens.
+2. **`mca_x/edge.py` — `EdgeClient`** (Python, desktop/testing/Termux):
+   local SQLite memory (same typed records, validators, epistemic
+   statuses), offline domain-gated retrieval, local validation,
+   capability reporting, and sync of local records + metadata-carrying
+   embeddings to the backend API when online. Offline, records are
+   retained locally and sync reports `offline … retained locally` —
+   graceful degradation, no data loss.
 
 ```python
 from mca_x.edge import EdgeClient

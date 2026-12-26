@@ -52,3 +52,42 @@ all still pass + 28 new MXMF). MXMF benchmark on real repo docs corpus
 2. Postgres MXMF backend behind the same fabric interface.
 3. Trained-embedding vector-profile re-benchmark once provider keys exist.
 4. OpenZL trained profiles on representative record collections.
+
+## v0.5.0 build-out (2026-12-25)
+
+Stephen's correction applied: "build out" (not vote out) neural
+arithmetic coding and every other unfinished component before pushing,
+except components needing his account/host details.
+
+| Component | Built out | Proof |
+|---|---|---|
+| Neural arithmetic coding | `mca_x/mxmf/neural_arith.py`: neural context-mixing MLP + exact range coder, pinned params, cap/chunking, corruption detection; registry experimental-archival | exact round-trip tests; ratio 2.072 vs lzma 2.028/zstd 1.948 (8 KB sample), ~700× encode cost |
+| KVTC | `mca_x/mxmf/kvtc.py`: PCA calibration, bit allocation, quantization, entropy coding, attention error; SessionKVCache mode="kvtc" + exact fallback | 256-token balanced ratio 2.626, attn relFrob 0.054, cosine 0.9986 |
+| Postgres MXMF | dialect-adapter fabric parity, BYTEA segments, migrations 003+004, rollback+re-init | integration tests vs real PostgreSQL 16.2 locally; pgvector/pg16 in CI |
+| GPU profile | `docker-compose.gpu.yml`: pinned Ollama, NVIDIA reservation, init pull, healthchecks, app wiring | CI `docker compose config` rendering; execution = host exception |
+| Android edge | `android/` framework-only Kotlin app: SQLite, offline envelope search, Keystore API key, sync, hardware detection | CI android-build debug APK (after workflow paste); no on-device claim yet |
+| Learned routing | RoutingGate held-out margin auto-enable/auto-disable, consent collection, API + plan labelling | gate tests both directions |
+| Tensor/HDC | supported status, config flags, HDC persistence both backends + endpoints, benchmark rows | tests + measured rows |
+| Production extras | image installs `production` extras by default | CI docker assertion (OpenZL/zstd/Fernet) |
+| Scale | SQL-indexed manifest, exact bounded-materialization vector search, candidate_limit param | 3,000-record benchmark; brute-force-identical top-k test; prefilter overlap 0.875 measured |
+
+Also fixed en route (found by running the pg suite locally): fresh
+installs no longer require pgcrypto; `record_versions.record_id` is
+TEXT (migration 004 repairs existing DBs); counter-upsert ambiguity and
+predictive GROUP BY on Postgres; boolean/JSONB dialect handling.
+
+Files added: mca_x/mxmf/neural_arith.py, mca_x/mxmf/kvtc.py,
+database/postgres/004_v050_buildout.sql, docker-compose.gpu.yml,
+android/ (Gradle + Kotlin app), tests/test_v050_buildout.py (24 tests).
+Modified additively; no existing API/record format broken (tensor
+`experimental` key kept, now False with `status: supported`;
+`GET /api/v1/memory/records`, routing and HDC endpoints are additive).
+
+Test results: 182 total — 176 pass locally, 6 Postgres-gated (also run
+locally against real PG 16.2: 6/6 pass).
+
+Remaining exceptions (account/host only): hosting/domain/DNS/TLS;
+LLM + embedding provider keys; Stephen's single CI re-paste (then
+Docker/APK/GPU-render proofs land); live model-internal KV on a local
+runtime; GPU execution on an NVIDIA host; on-device APK proof on the
+S24 FE. Sweep classification: docs/VERIFICATION.md.

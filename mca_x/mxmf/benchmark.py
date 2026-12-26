@@ -15,7 +15,7 @@ import glob, json, math, os, resource, statistics, struct, time
 from .. import embeddings as emb
 from ..store import Store
 from ..util import canonical_json
-from . import codecs, specialized
+from . import codecs, kvtc as kvtc_mod, neural_arith, specialized
 from .fabric import MemoryFabric
 
 
@@ -47,6 +47,74 @@ def _timeit(fn, repeats=3):
     return out, round(best, 3)
 
 
+def _scale_benchmark(docs, target_records=3000):
+    """Few-thousand-record corpus from real doc chunks: manifest search,
+    vector search (exact bounded materialization), retrieval latency,
+    and candidate-prefilter exactness vs no-prefilter brute force."""
+    from .. import retrieval as retrieval_mod
+    chunks = []
+    for path, text in docs:
+        body = text.decode("utf-8", "replace")
+        for i in range(0, len(body), 240):
+            if len(body[i:i + 240]) > 80:
+                chunks.append((path, body[i:i + 240]))
+    store = Store(":memory:"); store.seed_domains()
+    fabric = MemoryFabric(store)
+    n = 0
+    while n < target_records:
+        path, chunk = chunks[n % len(chunks)]
+        store.create_record({
+            "record_id": f"scale-{n}", "domain_id": "scientific_research",
+            "content": chunk + f" [chunk {n}]",
+            "epistemic_status": "OBSERVED",
+            "provenance": {"source_id": path, "source_type": "file"},
+            "entity_ids": [f"entity-{n % 50}"]}, tenant="scale")
+        if n % 3 == 0:
+            fabric.put(chunk.encode(), tenant="scale",
+                       domain_id="scientific_research",
+                       provenance={"source_id": path},
+                       epistemic_status="OBSERVED",
+                       entity_ids=[f"entity-{n % 50}"])
+        n += 1
+
+    def p50(fn, repeats=9):
+        lat = []
+        for _ in range(repeats):
+            t0 = time.perf_counter(); out = fn()
+            lat.append((time.perf_counter() - t0) * 1000)
+        return out, round(statistics.median(lat), 3)
+
+    manifest, manifest_ms = p50(lambda: fabric.search_manifest(
+        tenant="scale", domain_id="scientific_research",
+        epistemic_status="OBSERVED", entity_id="entity-7", limit=50))
+    vec, vec_ms = p50(lambda: store.search_embeddings(
+        query="memory fabric compression provenance", tenant="scale",
+        top_k=8))
+    query = "memory fabric compression provenance epistemic metadata"
+    bounded, retrieval_ms = p50(lambda: retrieval_mod.search(
+        store, query, tenant="scale", top_k=8))
+    brute = retrieval_mod.search(store, query, tenant="scale", top_k=8,
+                                 candidate_limit=None)
+    bounded_ids = [r["record"]["record_id"] for r in bounded["results"]]
+    brute_ids = [r["record"]["record_id"] for r in brute["results"]]
+    overlap = (len(set(bounded_ids) & set(brute_ids))
+               / max(1, len(brute_ids)))
+    result = {
+        "records": target_records,
+        "fabric_objects": sum(fabric.metrics("scale")["objects_by_tier"].values()),
+        "manifest_search_p50_ms": manifest_ms,
+        "manifest_hits": len(manifest),
+        "vector_search_p50_ms": vec_ms,
+        "vector_candidates_scanned": vec["candidates_scanned"],
+        "vector_candidates_materialized": vec["candidates_materialized"],
+        "retrieval_p50_ms": retrieval_ms,
+        "retrieval_prefilter_top8_overlap_vs_brute_force": round(overlap, 4),
+        "retrieval_prefilter_exact_order": bounded_ids == brute_ids,
+    }
+    store.close()
+    return result
+
+
 def run_benchmark(root=".") -> dict:
     docs = _corpus(root)
     corpus = b"\n".join(d for _, d in docs)
@@ -66,11 +134,17 @@ def run_benchmark(root=".") -> dict:
         if not codec.available():
             codec_rows.append({"codec": name, "available": False})
             continue
-        for label, data, dtype in (("docs_corpus", corpus, "bytes"),
-                                   ("records_json", records_payload,
-                                    "structured_json")):
-            encoded, enc_ms = _timeit(lambda: codec.encode(data)[0])
-            decoded, dec_ms = _timeit(lambda: codec.decode(encoded))
+        datasets = (("docs_corpus", corpus, "bytes"),
+                    ("records_json", records_payload, "structured_json"))
+        if name == "neural-arith":
+            # Experimental-archival: capped input, pure-Python speed.
+            # Benchmarked on a bounded real-doc sample, labelled as such;
+            # lzma/zstd rows below use the identical sample for comparison.
+            datasets = (("docs_sample_8k", corpus[:8192], "bytes"),)
+        for label, data, dtype in datasets:
+            repeats = 1 if name == "neural-arith" else 3
+            encoded, enc_ms = _timeit(lambda: codec.encode(data)[0], repeats)
+            decoded, dec_ms = _timeit(lambda: codec.decode(encoded), repeats)
             codec_rows.append({
                 "codec": name, "dataset": label, "available": True,
                 "raw_bytes": len(data), "stored_bytes": len(encoded),
@@ -118,6 +192,66 @@ def run_benchmark(root=".") -> dict:
             "cmd_objects_per_mb": round(cmd, 2)})
         store.close()
 
+    # neural-arith comparison set: identical 8 KB real-doc sample
+    sample = corpus[:8192]
+    neural_comparison = []
+    for name in ("neural-arith", "lzma", "zstd", "bz2", "zlib"):
+        codec = codecs.REGISTRY[name]
+        if not codec.available():
+            neural_comparison.append({"codec": name, "available": False,
+                                      "dataset": "docs_sample_8k"})
+            continue
+        repeats = 1 if name == "neural-arith" else 3
+        encoded, enc_ms = _timeit(lambda: codec.encode(sample)[0], repeats)
+        decoded, dec_ms = _timeit(lambda: codec.decode(encoded), repeats)
+        neural_comparison.append({
+            "codec": name, "dataset": "docs_sample_8k", "available": True,
+            "raw_bytes": len(sample), "stored_bytes": len(encoded),
+            "ratio": round(len(sample) / max(1, len(encoded)), 3),
+            "encode_ms": enc_ms, "decode_ms": dec_ms,
+            "round_trip_exact": decoded == sample})
+
+    # KVTC algorithm components on doc-embedding-derived K/V matrices.
+    # Hashing embeddings are near-isotropic, so PCA gains are a floor,
+    # not a model-KV claim. Basis storage counted in stored bytes.
+    small_chunks = []
+    for path, text in docs:
+        body = text.decode("utf-8", "replace")
+        for i in range(0, len(body), 160):
+            if len(body[i:i + 160]) > 80:
+                small_chunks.append(body[i:i + 160])
+    kv_vectors = [emb.hashing_embedding(c) for c in small_chunks]
+    kvtc_rows = []
+    for tokens in (128, 256):
+        if len(kv_vectors) < tokens * 2 + 16:
+            continue
+        keys = kv_vectors[:tokens]
+        values = kv_vectors[tokens:tokens * 2]
+        queries = kv_vectors[tokens * 2:tokens * 2 + 16]
+        for profile in ("high", "balanced", "density", "archival"):
+            row = kvtc_mod.evaluate_kv(keys, values, queries, profile)
+            row["tokens"] = tokens
+            row["dim"] = len(keys[0])
+            kvtc_rows.append(row)
+
+    # tensor + HDC measured rows
+    from .. import hdc as hdc_mod, tensors as tensor_mod
+    matrix = [v[:32] for v in kv_vectors[:64]]
+    tensor_rows = []
+    q8 = tensor_mod.quantize_int8(matrix)
+    tensor_rows.append({"representation": "int8", "shape": [64, 32],
+                        "rmse": q8["rmse"],
+                        "compression_ratio": q8["compression_ratio"]})
+    for rank in (2, 4, 8):
+        lr = tensor_mod.low_rank_approx(matrix, rank)
+        tensor_rows.append({"representation": f"low_rank_{rank}",
+                            "shape": [64, 32], "rmse": lr["rmse"],
+                            "compression_ratio": lr["compression_ratio"]})
+    hdc_rows = hdc_mod.HypervectorSpace(dim=2048, seed=42).capacity_report(200)
+
+    # scale: few-thousand-record real-doc-chunk corpus
+    scale_rows = _scale_benchmark(docs)
+
     # KV cache boundary measurement (long-context-sized arrays)
     kv = specialized.SessionKVCache(bits=4)
     rows = [[math.sin(i * 0.01 + j) for j in range(64)] for i in range(2048)]
@@ -137,7 +271,12 @@ def run_benchmark(root=".") -> dict:
         "deployment_profiles": profile_rows,
         "kv_cache_boundary": kv_stats,
         "kvtc": specialized.kvtc_status(),
+        "kvtc_profiles": kvtc_rows,
         "neural_archival": specialized.NeuralArchiveEngine().status(),
+        "neural_comparison_8k": neural_comparison,
+        "tensor_profiles": tensor_rows,
+        "hdc_capacity": hdc_rows,
+        "scale": scale_rows,
         "peak_rss_mb": round(resource.getrusage(
             resource.RUSAGE_SELF).ru_maxrss / 1024, 1),
         "cmd_definition": "verified_retrievable_objects x provenance_"
@@ -174,6 +313,19 @@ def main():
               f"tiers={r['tiers']}")
     print(f"\nKV cache boundary: ratio={result['kv_cache_boundary']['ratio']} "
           f"({result['kv_cache_boundary']['label']})")
+    print("\nneural-arith vs classical (identical 8 KB real-doc sample):")
+    for r in result["neural_comparison_8k"]:
+        if not r["available"]:
+            print(f"  {r['codec']}: unavailable in this environment")
+        else:
+            print(f"  {r['codec']}: ratio={r['ratio']} enc={r['encode_ms']}ms "
+                  f"dec={r['decode_ms']}ms exact={r['round_trip_exact']}")
+    print("\nKVTC profiles (doc-embedding K/V, basis counted):")
+    for r in result["kvtc_profiles"]:
+        print(f"  tokens={r['tokens']} {r['profile']}: ratio={r['ratio']} "
+              f"attn_rel_frob={r['relative_frobenius_error']} "
+              f"cos={r['mean_output_cosine']}")
+    print("\nscale:", json.dumps(result["scale"]))
 
 
 if __name__ == "__main__":

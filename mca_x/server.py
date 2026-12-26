@@ -155,7 +155,18 @@ class Gateway:
                 model_id=body.get("model_id"), top_k=int(body.get("top_k", 8)),
                 max_context_tokens=int(body.get("max_context_tokens", 2000)),
                 write_memory=bool(body.get("write_memory")),
-                output_schema=body.get("output_schema"), actor=role)
+                output_schema=body.get("output_schema"), actor=role,
+                routing_gate=self._routing_gate(s, tenant))
+        if method == "POST" and path == "/api/v1/routing/examples":
+            need("writer")
+            from . import routing as routing_mod
+            return 201, routing_mod.collect_example(
+                s, body.get("query", ""), body.get("domain_id", ""),
+                tenant=tenant, consent=bool(body.get("consent")))
+        if method == "GET" and path == "/api/v1/routing/status":
+            need("reader")
+            gate = self._routing_gate(s, tenant)
+            return 200, gate.status()
         if method == "POST" and path == "/api/v1/domains":
             need("writer"); return 201, s.upsert_domain(body, tenant=tenant, actor=role)
         if method == "GET" and path == "/api/v1/domains":
@@ -168,6 +179,17 @@ class Gateway:
             need("reader"); return 200, s.validate_against_domain(m.group(1), body, tenant)
         if method == "POST" and path == "/api/v1/memory/records":
             need("writer"); return 201, s.create_record(body, tenant=tenant, actor=role)
+        if method == "GET" and path == "/api/v1/memory/records":
+            # Additive (v0.5.0): edge sync pull. Records carry envelopes.
+            need("reader")
+            limit = min(int((query.get("limit") or ["200"])[0]), 1000)
+            domain = (query.get("domain_id") or [None])[0]
+            records = s.list_records(
+                tenant, domain_ids=[domain] if domain else None)[:limit]
+            for rec in records:
+                env = s.get_envelope(rec["record_id"], tenant=tenant)
+                if env: rec["metadata_envelope"] = env
+            return 200, {"records": records, "total": len(records)}
         m = re.fullmatch(r"/api/v1/memory/records/([^/]+)", path)
         if method == "GET" and m:
             need("reader"); return 200, s.get_record(m.group(1), tenant)
@@ -238,12 +260,24 @@ class Gateway:
                                                tenant, actor=role)
         if method == "POST" and path == "/api/v1/tensors/store":
             need("writer")
-            if os.environ.get("MCA_X_EXPERIMENTAL_TENSORS", "1").lower() in ("0","false","no"):
-                raise ForbiddenError("tensor memory disabled by MCA_X_EXPERIMENTAL_TENSORS")
+            if (os.environ.get("MCA_X_TENSORS",
+                    os.environ.get("MCA_X_EXPERIMENTAL_TENSORS", "1")).lower()
+                    in ("0","false","no")):
+                raise ForbiddenError("tensor memory disabled by MCA_X_TENSORS")
             return 201, s.store_tensor(body, tenant=tenant, actor=role)
         if method == "POST" and path == "/api/v1/tensors/query":
             need("reader")
             return 200, s.query_tensor(body.get("tensor_id",""), slices=body.get("slices"), tenant=tenant)
+        if method == "POST" and path == "/api/v1/hdc/bindings":
+            need("writer")
+            if os.environ.get("MCA_X_HDC", "1").lower() in ("0","false","no"):
+                raise ForbiddenError("HDC disabled by MCA_X_HDC")
+            return 201, s.store_hdc_binding(body, tenant=tenant, actor=role)
+        m = re.fullmatch(r"/api/v1/hdc/bindings/([^/]+)", path)
+        if method == "GET" and m:
+            need("reader"); return 200, s.get_hdc_binding(m.group(1), tenant)
+        if method == "POST" and path == "/api/v1/hdc/query":
+            need("reader"); return 200, s.query_hdc(body, tenant=tenant)
         if method == "POST" and path == "/api/v1/inference/generate":
             need("reader")
             messages = body.get("messages") or [{"role":"user","content":body.get("prompt","")}]
@@ -261,6 +295,17 @@ class Gateway:
         if path.startswith("/api/v1/mxmf/"):
             return self._dispatch_mxmf(method, path, body, role, tenant)
         raise ValidationError(f"no route for {method} {path}")
+
+    def _routing_gate(self, store, tenant):
+        """Gate refreshed from consented examples on each use: cheap at
+        example-set scale, and regression auto-disable is immediate."""
+        from . import routing as routing_mod
+        gate = getattr(self, "_gate", None)
+        if gate is None:
+            gate = routing_mod.RoutingGate()
+            self._gate = gate
+        gate.refresh_from_store(store, tenant)
+        return gate
 
     def _fabric(self):
         fabric = getattr(self, "_mxmf_fabric", None)
@@ -351,9 +396,10 @@ def openapi_document() -> dict:
     paths = {}
     for p, methods in [
         ("/api/v1/reasoning/query",["post"]),("/api/v1/reasoning/plan",["post"]),
+        ("/api/v1/routing/examples",["post"]),("/api/v1/routing/status",["get"]),
         ("/api/v1/domains",["get","post"]),("/api/v1/domains/{domain_id}",["get"]),
         ("/api/v1/domains/{domain_id}/validate",["post"]),
-        ("/api/v1/memory/records",["post"]),("/api/v1/memory/records/{record_id}",["get","delete"]),
+        ("/api/v1/memory/records",["get","post"]),("/api/v1/memory/records/{record_id}",["get","delete"]),
         ("/api/v1/memory/search",["post"]),("/api/v1/memory/consolidate",["post"]),
         ("/api/v1/memory/export",["get"]),
         ("/api/v1/hypergraph/entities",["post"]),("/api/v1/hypergraph/hyperedges",["post"]),
@@ -363,6 +409,8 @@ def openapi_document() -> dict:
         ("/api/v1/memory/records/{record_id}/archive",["post"]),
         ("/api/v1/memory/records/{record_id}/epistemic",["post"]),
         ("/api/v1/tensors/store",["post"]),("/api/v1/tensors/query",["post"]),
+        ("/api/v1/hdc/bindings",["post"]),("/api/v1/hdc/bindings/{binding_id}",["get"]),
+        ("/api/v1/hdc/query",["post"]),
         ("/api/v1/inference/generate",["post"]),("/api/v1/intersection",["post"]),
         ("/api/v1/models",["get"]),("/api/v1/health",["get"]),("/api/v1/ready",["get"]),
         ("/api/v1/metrics",["get"]),("/api/v1/metrics/prometheus",["get"]),

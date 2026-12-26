@@ -1027,7 +1027,8 @@ class PgStore:
         if slices:
             data = tensor_mod.slice_tensor(data, slices)
         t["data"] = data
-        t["experimental"] = True
+        t["experimental"] = False  # promoted v0.5.0; key kept for API compat
+        t["status"] = "supported"
         meta = t.pop("metadata", None)
         if meta:
             t["metadata_envelope"] = meta
@@ -1041,11 +1042,71 @@ class PgStore:
         return [self.query_tensor(r["tensor_id"], tenant=tenant) for r in rows]
 
     # ---------------- traces / routing / counts / backup ----------------
-    def add_routing_example(self, query, domain_id, tenant="default"):
+
+    # ---------------- HDC bindings (supported, v0.5.0) ----------------
+    def store_hdc_binding(self, payload: dict, tenant="default", actor="system"):
+        from . import hdc as hdc_mod
+        role_filler = payload.get("role_filler") or {}
+        if not role_filler: raise ValidationError("role_filler: required")
+        dim = int(payload.get("dim", 2048)); seed = int(payload.get("seed", 42))
+        space = hdc_mod.HypervectorSpace(dim=dim, seed=seed)
+        record_id = payload.get("record_id")
+        if record_id:
+            env = self.get_record(record_id, tenant)["metadata_envelope"]
+        else:
+            env = env_mod.build_generic_envelope(
+                "hdc_binding", payload.get("binding_id") or "pending",
+                tenant_id=tenant, domain_id=payload.get("domain_id"),
+                epistemic_status=payload.get("epistemic_status", "UNKNOWN"),
+                provenance=payload.get("provenance") or {},
+                entity_ids=list(role_filler.values()),
+                content=canonical_json(role_filler))
+        binding = hdc_mod.encode_record_with_envelope(space, role_filler, env)
+        bid = payload.get("binding_id") or new_id("hdc_")
         with self._lock:
             self.conn.execute(
-                "INSERT INTO routing_examples(tenant_id,query,domain_id) VALUES (%s,%s,%s)",
-                (tenant, query, domain_id))
+                "INSERT INTO hdc_bindings(binding_id,tenant_id,record_id,dim,seed,"
+                "role_filler,vector,metadata,metadata_hash) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON CONFLICT (binding_id) DO UPDATE SET role_filler=EXCLUDED.role_filler,"
+                "vector=EXCLUDED.vector,metadata=EXCLUDED.metadata,"
+                "metadata_hash=EXCLUDED.metadata_hash",
+                (bid, tenant, record_id, dim, seed, canonical_json(role_filler),
+                 canonical_json(binding["vector"]),
+                 canonical_json(binding["metadata_envelope"]),
+                 binding["metadata_hash"]))
+            self._audit(tenant, actor, "hdc.store", {"binding_id": bid})
+            self.conn.commit()
+        return self.get_hdc_binding(bid, tenant)
+
+    def get_hdc_binding(self, binding_id, tenant="default"):
+        row = self.conn.execute(
+            "SELECT * FROM hdc_bindings WHERE binding_id=%s AND tenant_id=%s",
+            (binding_id, tenant)).fetchone()
+        self.conn.rollback()
+        if not row: raise NotFoundError(f"hdc binding '{binding_id}' not found")
+        b = {k: _iso(v) for k, v in row.items()}
+        b["metadata_envelope"] = b.pop("metadata")
+        b["status"] = "supported"
+        return b
+
+    def query_hdc(self, payload: dict, tenant="default"):
+        from . import hdc as hdc_mod
+        binding = self.get_hdc_binding(payload.get("binding_id", ""), tenant)
+        space = hdc_mod.HypervectorSpace(dim=binding["dim"], seed=binding["seed"])
+        candidates = payload.get("candidates") or list(binding["role_filler"].values())
+        role = payload.get("role")
+        if role:
+            result = hdc_mod.unbind_filler_with_envelope(space, binding, role, candidates)
+        else:
+            result = hdc_mod.cleanup_with_envelope(space, binding, candidates)
+        result["binding_id"] = binding["binding_id"]
+        return result
+
+    def add_routing_example(self, query, domain_id, tenant="default", consent=False):
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO routing_examples(tenant_id,query,domain_id,consent) VALUES (%s,%s,%s,%s)",
+                (tenant, query, domain_id, bool(consent)))
             self.conn.commit()
 
     def routing_examples(self, tenant="default"):
