@@ -91,3 +91,10 @@ LLM + embedding provider keys; Stephen's single CI re-paste (then
 Docker/APK/GPU-render proofs land); live model-internal KV on a local
 runtime; GPU execution on an NVIDIA host; on-device APK proof on the
 S24 FE. Sweep classification: docs/VERIFICATION.md.
+
+## v0.6.0 — neural-arith v2 LZMA encode-time parity (2026-12-25)
+Research doc `docs/NEURAL_CODEC_RESEARCH.md`; integer context-mixing
++ LZ/repeat-offset hybrid, native C99 accelerator with bit-exact
+Python reference, parallel 1 MiB blocks, v1 legacy decode, gated
+ARCHIVAL candidate. Encode beats lzma6 at 64 KB+ (SciFact), ratio
+trails 3-9% — gate not passed, ARCHIVAL stays lzma. 190 tests.

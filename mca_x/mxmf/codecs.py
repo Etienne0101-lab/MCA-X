@@ -345,25 +345,54 @@ class VectorQuant(Codec):
 
 
 class NeuralArith(Codec):
-    """Neural arithmetic coding (v0.5.0, built out): PAQ-style neural
-    context-mixing MLP + exact binary range coder, pure stdlib.
-    Experimental-archival: never selected by any deployment profile,
-    never in the active pathway; explicit request only. Exact lossless
-    (SHA-256 verified); slow — measured vs lzma/zstd in BENCHMARKS.md."""
-    name = "neural-arith"; version = "1"
+    """Neural arithmetic coding v2 (v0.6.0): integer-only PAQ-style
+    logistic context mixing + LZ/repeat-offset front-end + carry-less
+    binary range coder. Native C accelerator (ctypes) with bit-exact
+    pure-Python reference fallback; v1 streams remain decodable.
+    Exact lossless (SHA-256 verified). ARCHIVAL candidate: becomes
+    eligible as archival default only when the measured quality gate
+    (ratio >= lzma preset 6 AND encode <= lzma preset 6 on larger
+    corpora) passes — see docs/NEURAL_CODEC_RESEARCH.md/BENCHMARKS.md.
+    Until then explicit request only; never in the active pathway."""
+    name = "neural-arith"; version = "2"
     data_types = ("text", "bytes")
-    encode_complexity = "O(n) bits, online SGD per bit (slow)"
-    decode_complexity = "O(n) bits, identical learning replay (slow)"
-    reconstruction = "decoder + pinned seed/architecture/hyperparams"
-    limitations = ("small online model (not LLM-class); input cap "
-                   "256 KiB/object chunked at 32 KiB; archival only")
+    encode_complexity = "O(n) tokens; native ~LZMA-preset-6 speed class"
+    decode_complexity = "O(n) tokens; faster than encode"
+    reconstruction = "decoder + pinned integer model/architecture/block size"
+    limitations = ("ratio still below lzma preset 6 on measured corpora "
+                   "(see BENCHMARKS.md); input cap 16 MiB/object; "
+                   "pure-Python fallback identical bytes but slow")
     compatibility = "experimental-archival"
     def encode(self, data, params=None):
-        from . import neural_arith
-        return neural_arith.encode(data)
+        from . import neural_arith2
+        p = params or {}
+        return neural_arith2.encode_v2(
+            data, parallel=bool(p.get("parallel")),
+            workers=int(p.get("workers", 4)),
+            force_reference=bool(p.get("force_reference")))
     def decode(self, data, params=None):
-        from . import neural_arith
-        return neural_arith.decode(data, params)
+        from . import neural_arith, neural_arith2
+        if len(data) > 4 and data[:4] == b"MXNA" and data[4] == 2:
+            return neural_arith2.decode_v2(data, params)
+        return neural_arith.decode(data, params)  # v1 legacy
+
+
+def neural_archival_gate(rows: list[dict]) -> dict:
+    """Quality gate for promoting neural-arith to ARCHIVAL default.
+    rows: benchmark dicts with codec/ratio/encode_ms at a larger size.
+    Eligible only if ratio >= lzma6 and encode_ms <= lzma6."""
+    by = {r["codec"]: r for r in rows}
+    na, lz = by.get("neural-arith-v2"), by.get("lzma6")
+    if not na or not lz:
+        return {"eligible": False, "reason": "missing neural-arith-v2/lzma6 rows"}
+    ok = na["ratio"] >= lz["ratio"] and na["encode_ms"] <= lz["encode_ms"]
+    return {"eligible": ok,
+            "ratio_neural": na["ratio"], "ratio_lzma6": lz["ratio"],
+            "encode_ms_neural": na["encode_ms"],
+            "encode_ms_lzma6": lz["encode_ms"],
+            "reason": ("gate passed" if ok else
+                       "gate not passed; ARCHIVAL stays lzma, neural-arith "
+                       "explicit-request only")}
 
 
 REGISTRY = {c.name: c for c in
@@ -395,7 +424,8 @@ PROFILES = {
                        "vector_bits": 4, "tier_bias": 0,
                        "deferred_compression": True},
     "ARCHIVAL": {"structured": "lzma", "bytes": "lzma",
-                 "vector_bits": 2, "tier_bias": 2},
+                 "vector_bits": 2, "tier_bias": 2,
+                 "archival_candidate": "neural-arith"},
 }
 
 

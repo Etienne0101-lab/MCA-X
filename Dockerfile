@@ -6,12 +6,16 @@ FROM python:3.12-slim
 # hosted/Ollama/llama.cpp/vLLM embedding endpoint, or build with
 # --build-arg INSTALL_EXTRAS=all on a host that can carry it.
 ARG INSTALL_EXTRAS=production
+ARG NATIVE_MARCH=0
 WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY mca_x/ ./mca_x/
 COPY database/ ./database/
 COPY scripts/ ./scripts/
-RUN pip install --no-cache-dir ".[${INSTALL_EXTRAS}]" \
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+ && MCA_X_NATIVE_MARCH=${NATIVE_MARCH} python3 scripts/build_native.py \
+ && apt-get purge -y gcc libc6-dev && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir ".[${INSTALL_EXTRAS}]" \
  && useradd --create-home --uid 10001 mcax \
  && mkdir -p /data && chown -R mcax:mcax /app /data
 USER mcax

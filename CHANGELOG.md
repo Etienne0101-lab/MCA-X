@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.0 — Neural-arith v2: LZMA encode-time parity (2026-12-25)
+- Research-first redesign (`docs/NEURAL_CODEC_RESEARCH.md`): rANS,
+  PAQ/cmix context mixing + SSE/APM + match models, NNCP-class
+  neural compression (distill to integer LUTs), float-determinism,
+  LZ+entropy hybrids. Design chosen from evidence, not hype.
+- Neural-arith v2: integer-only logistic context mixer (8 hashed
+  multi-order/word/sparse context tables + match-expected + bias,
+  stretch/squash LUTs, online integer weights, 2 APM stages) behind
+  an LZ77 front-end (hash-chain search, lazy eval, rep0-rep3 repeat
+  offsets, price-aware scoring); carry-less binary range coder.
+  Native C99 accelerator (`mca_x/mxmf/native/mxna.c`, ctypes,
+  `scripts/build_native.py`, Docker + CI build it) with bit-exact
+  pure-Python reference fallback (identical bytes, tested).
+  Independent 1 MiB blocks; parallel encoding output == serial.
+  v1 streams remain decodable; metadata pins model/block/engine.
+- Measured (SciFact text, median of 5): encode beats lzma preset 6
+  at 64 KB/256 KB/1 MB (2.85/2.88/2.02 vs 2.59/2.11/1.41 MB/s),
+  8 KB within ~15%; ratio trails lzma6 by ~3-9% (3.378 vs 3.683
+  at 1 MB) — encode-time parity met, ratio parity NOT met.
+  ARCHIVAL stays lzma; neural-arith v2 is the gated candidate
+  (`codecs.neural_archival_gate`), explicit-request only.
+- Tests: 190 total (8 new v2: round-trip, legacy v1, Python/native
+  byte identity, corruption, parallel=serial, CI-safe parity).
+  CI: new native-parity job (Stephen: single re-paste of
+  ci/mca-x-ci.yml). No binaries committed.
+
 ## 0.5.0 — Build-out: all unfinished components (2026-12-25)
 - Neural arithmetic coding, real: PAQ-style neural context-mixing MLP
   (orders 0/1/2 + hashed embedding, online SGD identical in

@@ -1,6 +1,6 @@
 # GitHub Actions CI. NOTE: copy this file to .github/workflows/mca-x-ci.yml
 # in the repo (the connector used to push cannot write .github/workflows/).
-# Stephen: re-paste this updated file ONCE for v0.5.0 (test + docker +
+# Stephen: re-paste this updated file ONCE for v0.6.0 (test + docker +
 # postgres/MXMF + android-build jobs; GPU compose rendering validated,
 # GPU execution itself needs your GPU host).
 name: MCA-X CI
@@ -154,3 +154,17 @@ jobs:
           name: mca-x-edge-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+  native-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build native neural-arith v2 accelerator (portable baseline)
+        run: python scripts/build_native.py
+      - name: Native/reference byte-identity + parity tests
+        run: python -m unittest tests.test_neural_arith_v2 -v
+      - name: Codec benchmark vs lzma (parity report)
+        run: python -m mca_x.mxmf.benchmark --codec-parity

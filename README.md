@@ -47,7 +47,7 @@ RAG, recall **0.612 vs 0.096**, MRR **0.526 vs 0.073**, citation coverage
 **1.000 vs 0.000**, metadata completeness **1.000 vs 0.000**, mean context
 tokens **278 vs 1,868**; plain dense is faster per query (p50 ~85 ms vs
 ~105 ms). Synthetic benchmarks (v2/v3) are mechanism/regression tests,
-labelled as such — see [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Zero-dependency Python 3.11+ (stdlib + SQLite)
+labelled as such — see [docs/BENCHMARKS.md, docs/NEURAL_CODEC_RESEARCH.md](docs/BENCHMARKS.md). Zero-dependency Python 3.11+ (stdlib + SQLite)
 core — every subsystem runs and is tested anywhere, CPU-only, air-gapped,
 or Android-edge-adjacent, with no install step. PostgreSQL/pgvector,
 Qdrant, TileDB, llama.cpp, Mamba, Outlines and friends are evaluated in

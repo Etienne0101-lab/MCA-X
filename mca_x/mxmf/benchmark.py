@@ -285,9 +285,115 @@ def run_benchmark(root=".") -> dict:
                           "operational; factors measured in [0,1])",
     }
 
+def codec_parity_benchmark(corpus: bytes | None = None,
+                           sizes=(8192, 65536, 262144, 1048576),
+                           repeats=5) -> dict:
+    """Neural-arith v2 vs lzma preset 6/1, zstd, bz2 on identical real
+    inputs: ratio, encode/decode ms + MB/s (median, warmup), exactness,
+    peak RSS. Corpus: MCA_X_BENCH_CORPUS file if set (e.g. SciFact
+    text), else distinct repo docs+code+tests concatenated."""
+    import bz2 as bz2_mod
+    import lzma as lzma_mod
+    from . import neural_arith2
+    source = "repo docs+code+tests (distinct)"
+    if corpus is None and os.environ.get("MCA_X_BENCH_CORPUS"):
+        with open(os.environ["MCA_X_BENCH_CORPUS"], "rb") as f:
+            corpus = f.read()
+        source = os.environ["MCA_X_BENCH_CORPUS"]
+    if corpus is None:
+        parts = []
+        for pattern in ("docs/*.md", "README.md", "CHANGELOG.md",
+                        "mca_x/**/*.py", "tests/*.py"):
+            for path in sorted(glob.glob(pattern, recursive=True)):
+                with open(path, "rb") as f:
+                    parts.append(f.read())
+        corpus = b"\n".join(parts)
+
+    def median_ms(fn):
+        fn()  # warmup
+        ts = []
+        out = None
+        for _ in range(repeats):
+            t0 = time.perf_counter(); out = fn()
+            ts.append((time.perf_counter() - t0) * 1000)
+        return out, statistics.median(ts)
+
+    rows = []
+    for size in sizes:
+        data = corpus[:size]
+        if len(data) < size:
+            rows.append({"size": size, "skipped": f"corpus only {len(corpus)} bytes"})
+            continue
+        contenders = [
+            ("neural-arith-v2", lambda d=data: neural_arith2.encode_v2(d)[0],
+             lambda c, n=len(data): neural_arith2.decode_v2(c)),
+            ("neural-arith-v2-parallel",
+             lambda d=data: neural_arith2.encode_v2(d, parallel=True)[0],
+             lambda c: neural_arith2.decode_v2(c)),
+            ("lzma6", lambda d=data: lzma_mod.compress(d, preset=6),
+             lambda c: lzma_mod.decompress(c)),
+            ("lzma1", lambda d=data: lzma_mod.compress(d, preset=1),
+             lambda c: lzma_mod.decompress(c)),
+            ("bz2", lambda d=data: bz2_mod.compress(d),
+             lambda c: bz2_mod.decompress(c)),
+        ]
+        try:
+            import zstandard
+            contenders.append(
+                ("zstd3", lambda d=data: zstandard.ZstdCompressor(level=3).compress(d),
+                 lambda c: zstandard.ZstdDecompressor().decompress(c, max_output_size=len(data))))
+        except ImportError:
+            import shutil, subprocess
+            if shutil.which("zstd"):
+                def zenc(d=data):
+                    return subprocess.run(["zstd", "-3", "-q", "-c"], input=d,
+                                          capture_output=True, check=True).stdout
+                def zdec(c):
+                    return subprocess.run(["zstd", "-d", "-q", "-c"], input=c,
+                                          capture_output=True, check=True).stdout
+                contenders.append(("zstd3-cli", zenc, zdec))
+            else:
+                rows.append({"size": size, "codec": "zstd3", "available": False})
+        for name, enc, dec in contenders:
+            comp, enc_ms = median_ms(enc)
+            back, dec_ms = median_ms(lambda c=comp: dec(c))
+            rows.append({
+                "size": size, "codec": name, "available": True,
+                "compressed": len(comp),
+                "ratio": round(size / len(comp), 3),
+                "encode_ms": round(enc_ms, 2),
+                "encode_mb_s": round(size / (enc_ms / 1000) / 1e6, 2),
+                "decode_ms": round(dec_ms, 2),
+                "decode_mb_s": round(size / (dec_ms / 1000) / 1e6, 2),
+                "exact": back == data,
+            })
+    return {"corpus_source": source, "corpus_bytes": len(corpus),
+            "native": neural_arith2.native_status(),
+            "peak_rss_mb": round(resource.getrusage(
+                resource.RUSAGE_SELF).ru_maxrss / 1024, 1),
+            "rows": rows}
+
 
 def main():
     import sys
+    if "--codec-parity" in sys.argv:
+        result = codec_parity_benchmark()
+        if "--json" in sys.argv:
+            print(json.dumps(result, indent=2)); return
+        print(f"codec parity — corpus {result['corpus_source']} "
+              f"({result['corpus_bytes']} bytes), native={result['native']}, "
+              f"peak RSS {result['peak_rss_mb']} MB")
+        for r in result["rows"]:
+            if r.get("skipped"):
+                print(f"  {r['size']}: skipped ({r['skipped']})")
+            elif not r.get("available"):
+                print(f"  {r['size']} {r['codec']}: unavailable")
+            else:
+                print(f"  {r['size']:>8} {r['codec']:<26} ratio={r['ratio']:.3f} "
+                      f"enc={r['encode_ms']:.1f}ms ({r['encode_mb_s']:.2f} MB/s) "
+                      f"dec={r['decode_ms']:.1f}ms ({r['decode_mb_s']:.2f} MB/s) "
+                      f"exact={r['exact']}")
+        return
     result = run_benchmark()
     if "--json" in sys.argv:
         print(json.dumps(result, indent=2)); return

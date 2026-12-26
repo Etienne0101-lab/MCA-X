@@ -130,3 +130,9 @@ unchanged.
   experimental-archival (by design), GRPO/STE/Gumbel documented
   research directions (no code, none implied), Mamba/SSM + TileDB
   evaluated-and-deferred in DEPENDENCY_AUDIT.md, test transport doubles.
+
+- v0.6.0 neural-arith v2: exact round-trips (empty/1-byte/random/
+  docs 8 KB/64 KB), v1 legacy decode via registry, Python/native
+  byte-identical streams, corruption/truncation/bad-magic refused,
+  parallel == serial output, CI-safe encode parity assertion
+  (<=1.5x lzma6 at 64 KB; measured <=1.0x on reference VM).

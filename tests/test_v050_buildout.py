@@ -69,7 +69,9 @@ class NeuralArithTests(unittest.TestCase):
         self.assertFalse(codec.lossy)
         self.assertEqual(codec.compatibility, "experimental-archival")
         for profile in codecs.PROFILES.values():
-            self.assertNotIn("neural-arith", str(profile))
+            # v0.6.0: named ARCHIVAL candidate only; never a default
+            self.assertNotEqual(profile.get("bytes"), "neural-arith")
+            self.assertNotEqual(profile.get("structured"), "neural-arith")
         status = specialized.NeuralArchiveEngine().status()
         self.assertFalse(status["auto_selected"])
         self.assertTrue(status["exact_lossless"])

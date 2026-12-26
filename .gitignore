@@ -11,3 +11,8 @@ build/
 *.db-shm
 eval-data/
 *.sql.bak
+
+# native accelerator build artifacts (never commit binaries)
+mca_x/mxmf/native/*.so
+mca_x/mxmf/native/*.dylib
+mca_x/mxmf/native/*.dll

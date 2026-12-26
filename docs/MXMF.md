@@ -120,7 +120,7 @@ counter slope, prediction hit-rate collapse (auto-disable event).
 | TurboQuant | **Style adapter only**: no official implementation exists; random-rotation scalar quantization, measured recall gates, derivatives only |
 | KVTC | **Algorithm components implemented** (`mca_x/mxmf/kvtc.py`): per-head/channel PCA calibration, greedy bit allocation, quantization, entropy coding, attention-output error measured; integrated into session KV cache with profiles + exact fallback. Live model-internal KV still requires a local runtime exposing KV state (host exception) |
 | ZipLLM/BitX | **Principle implementation**: chunk dedup + XOR-delta + lossless, byte-exact; not the ZipLLM system |
-| Neural arithmetic coding | **Implemented, experimental-archival**: PAQ-style neural context-mixing MLP + exact range coder, pure stdlib, pinned seed/hyperparams, SHA-256 verified, 256 KiB cap; explicit request only, never default/active pathway; ratio beats lzma/zstd on 8 KB sample at ~700× encode cost (BENCHMARKS.md) |
+| Neural arithmetic coding | **Implemented v2, experimental-archival candidate**: integer logistic context mixing + LZ/repeat-offset front-end + range coder; native C accelerator with bit-exact Python reference; v1 streams decodable; SHA-256 verified, 16 MiB cap; encode beats lzma preset 6 at 64 KB+ on SciFact, ratio trails ~3-9% — ARCHIVAL stays lzma until the measured gate passes (docs/NEURAL_CODEC_RESEARCH.md, BENCHMARKS.md) |
 | zstd | Real via extra or system binary |
 | Postgres MXMF backend | **Implemented**: fabric parity on pgstore (objects/segments BYTEA/manifest/tiers/consolidation/metrics/artifacts), migrations 003+004, integration-tested against real PostgreSQL 16; rollback drops tables + migration record and re-init reapplies |
 

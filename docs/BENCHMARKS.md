@@ -287,3 +287,49 @@ authoritative records stay in the store.
 Vector search on SQLite is an exact O(n) scan with O(top_k) envelope
 materialization; Postgres uses pgvector HNSW. >~100k records/tenant
 remains unbenchmarked on SQLite — use the Postgres profile.
+
+## v0.6.0 neural-arith v2 codec parity (2026-12-25, dev VM)
+
+Corpus: SciFact title+text concatenated (7,783,564 bytes, distinct
+real text; dataset not redistributed). Identical inputs, median of 5
+with warmup, exact round-trip verified for every row. Reproduce:
+`MCA_X_BENCH_CORPUS=<scifact-text> python3 -m mca_x.mxmf.benchmark --codec-parity`
+(native accelerator built via `python3 scripts/build_native.py`;
+peak RSS 75 MB). Design/research: `docs/NEURAL_CODEC_RESEARCH.md`.
+
+| Size | Codec | Ratio | Encode ms | Encode MB/s | Decode MB/s |
+|---:|---|---:|---:|---:|---:|
+| 8 KB | neural-arith v2 | 2.457 | 3.9 | 2.10 | 2.41 |
+| 8 KB | lzma6 | 2.453 | 3.4 | 2.43 | 34.5 |
+| 8 KB | lzma1 | 2.362 | 0.9 | 9.37 | 51.7 |
+| 8 KB | bz2 | 2.494 | 1.7 | 4.70 | 25.2 |
+| 8 KB | zstd3 (CLI) | 2.369 | 5.9 | 1.40 | 1.92 |
+| 64 KB | neural-arith v2 | 2.877 | 23.0 | 2.85 | 3.31 |
+| 64 KB | lzma6 | 2.966 | 25.3 | 2.59 | 31.3 |
+| 64 KB | lzma1 | 2.763 | 6.7 | 9.75 | 34.1 |
+| 64 KB | bz2 | 3.089 | 7.6 | 8.62 | 19.6 |
+| 64 KB | zstd3 (CLI) | 2.662 | 7.0 | 9.39 | 14.3 |
+| 256 KB | neural-arith v2 | 3.113 | 91.0 | 2.88 | 5.28 |
+| 256 KB | lzma6 | 3.291 | 124.2 | 2.11 | 40.6 |
+| 256 KB | lzma1 | 2.946 | 26.7 | 9.82 | 37.0 |
+| 256 KB | bz2 | 3.476 | 28.9 | 9.08 | 18.8 |
+| 256 KB | zstd3 (CLI) | 2.831 | 10.1 | 25.9 | 46.2 |
+| 1 MB | neural-arith v2 | 3.378 | 519 | 2.02 | 5.63 |
+| 1 MB | lzma6 | 3.683 | 745 | 1.41 | 47.2 |
+| 1 MB | lzma1 | 3.108 | 126 | 8.34 | 40.6 |
+| 1 MB | bz2 | 3.832 | 126 | 8.30 | 15.5 |
+| 1 MB | zstd3 (CLI) | 2.997 | 22 | 46.9 | 96.6 |
+
+Honest verdict: **single-thread encode-time parity with lzma preset
+6 is met at 64 KB and above** (neural-arith v2 encodes 1.1–1.5×
+faster; 8 KB is overhead-dominated and ~15% slower). **Ratio parity
+is not met**: v2 trails lzma6 ratio by ~3% (64 KB) to ~8–9%
+(256 KB–1 MB), and bz2 beats both on ratio+speed on this corpus.
+Decode is far slower than lzma decode (adaptive context mixing).
+Parallel block encoding (1 MiB blocks, output identical to serial):
+at 4 MB, 2 workers 1,739 ms vs serial 2,198 ms on this VM (1.5
+shared CPUs); 4 workers were slower — host scaling unproven.
+ARCHIVAL therefore stays on lzma; neural-arith v2 is the gated
+candidate (`codecs.neural_archival_gate`), explicit-request only.
+Next ratio lever, identified by token-cost profiling: price-based
+optimal parsing + richer offset/length contexts.
