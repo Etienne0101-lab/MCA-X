@@ -175,6 +175,8 @@ jobs:
         with:
           python-version: "3.12"
       - name: Build native neural-arith v2-v9 accelerator (portable baseline)
+        env:
+          MCA_X_NATIVE_MARCH: "0"
         run: python scripts/build_native.py
       - name: Native/reference byte-identity + parity tests
         run: python -m unittest tests.test_neural_arith_v2 tests.test_neural_arith_v3 tests.test_neural_arith_v45 tests.test_neural_arith_v6 tests.test_neural_arith_v7 tests.test_neural_arith_v8 tests.test_neural_arith_v9 -v
